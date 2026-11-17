@@ -485,6 +485,23 @@ register_mjlab_task(  # 7-40 LF4: LF3's mass input, the rope's timing paid direc
     runner_cls=YsSelfPlayRunner,
 )
 
+register_mjlab_task(  # LFPLAN 1단계 LF5: LF3 + the rope's timing anchored to the command clock (rope_clock) + the full game's start ramp
+    task_id="Mjlab-YsRopeLF5-Flat-MicroDuck",
+    env_cfg=make_ys_rope_duo_env_cfg(span=0.60, sep_w=2.0, trio_frac=0.5, mass_in=True, clock_w=2.0, start_ramp=1.0),
+    play_env_cfg=make_ys_rope_duo_env_cfg(play=True, span=0.60, sep_w=2.0, trio_frac=0.5, mass_in=True, clock_w=2.0, start_ramp=1.0),
+    rl_cfg=YsRopeRlCfg,
+    runner_cls=YsSelfPlayRunner,
+)
+
+for _id, _pw, _cw in (("LF6", 6.0, 4.0), ("LF6s", 12.0, 8.0)):  # LFPLAN 1단계 LF6: LF5 + the handle path pinned to rope14's 20 g one (two strengths)
+  register_mjlab_task(
+      task_id=f"Mjlab-YsRope{_id}-Flat-MicroDuck",
+      env_cfg=make_ys_rope_duo_env_cfg(span=0.60, sep_w=2.0, trio_frac=0.5, mass_in=True, clock_w=_cw, start_ramp=1.0, path_w=_pw),
+      play_env_cfg=make_ys_rope_duo_env_cfg(play=True, span=0.60, sep_w=2.0, trio_frac=0.5, mass_in=True, clock_w=_cw, start_ramp=1.0, path_w=_pw),
+      rl_cfg=YsRopeRlCfg,
+      runner_cls=YsSelfPlayRunner,
+  )
+
 from .ys_jump_env_cfg import YsJumpRlCfg, make_ys_jump_env_cfg
 
 register_mjlab_task(

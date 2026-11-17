@@ -133,6 +133,9 @@ def set_span(cfg, span: float) -> None:
     cfg.commands["head_pose"].span = span
 
 
+START_HOLD = (0.0, 2.0)  # LF5: s the circle stays 0 after a reset (U per env) when start_ramp > 0
+
+
 class RopeCircleCommand(hc.HeadCircleCommand):
   """5b's whole-body circle, scored at the T-handle stem end, plus the mirroring far handle."""
 
@@ -152,6 +155,9 @@ class RopeCircleCommand(hc.HeadCircleCommand):
     self._wander = torch.zeros(self.num_envs, 2, device=self.device)
     self._dx = torch.zeros(self.num_envs, device=self.device)  # rope9+: far handle x offset (episode + drift)
     self._dx_wander = torch.zeros(self.num_envs, device=self.device)
+    self._goal = torch.zeros(self.num_envs, device=self.device)  # LF5: the drawn circle size (amp) the start ramp grows to
+    self._hold = torch.zeros(self.num_envs, device=self.device)  # LF5: s the circle stays 0 after a reset
+    self._t = torch.zeros(self.num_envs, device=self.device)  # LF5: s since the reset (episode_length_buf is not yet zeroed when reset draws)
 
   def reset(self, env_ids):
     ids = slice(None) if env_ids is None else env_ids
@@ -163,6 +169,8 @@ class RopeCircleCommand(hc.HeadCircleCommand):
     self._hist[:, ids] = 0.0
     self._dx[ids] = torch.empty(n, device=self.device).uniform_(*self.cfg.partner_x_range)
     self._dx_wander[ids] = 0.0
+    self._hold[ids] = torch.empty(n, device=self.device).uniform_(*START_HOLD)
+    self._t[ids] = 0.0
     return super().reset(env_ids)
 
   def _resample_command(self, env_ids: torch.Tensor) -> None:
@@ -171,8 +179,19 @@ class RopeCircleCommand(hc.HeadCircleCommand):
       t = env_ids[torch.rand(len(env_ids), device=self.device) < self.cfg.trio_frac]
       self.amp[t], self.freq[t] = TRIO_R / hc.TIP_M_PER_RAD, TRIO_HZ
       self._write()
+    self._goal[env_ids] = self.amp[env_ids]
+    if self.cfg.start_ramp > 0:
+      self._ramp()
+      self._write()
+
+  def _ramp(self) -> None:
+    """LF5 (LFPLAN 1단계): the full game's start, the rope held still, then the circle grows (7-41: LF3 fell here)."""
+    self.amp = self._goal * ((self._t - self._hold) / self.cfg.start_ramp).clamp(0.0, 1.0)
 
   def _update_command(self) -> None:
+    if self.cfg.start_ramp > 0:
+      self._t += self._env.step_dt
+      self._ramp()
     super()._update_command()
     stem = self._robot.data.site_pos_w[:, self._sid]
     self._stem_c = torch.where(self._fresh[:, None], stem, self._stem_c + (stem - self._stem_c) * (self._env.step_dt / MIRROR_TAU))
@@ -204,6 +223,7 @@ class RopeCircleCommandCfg(hc.HeadCircleCommandCfg):
   partner_x_range: tuple[float, float] = (0.0, 0.0)  # far handle x offset (m) per episode, U; < 0 = toward the duck (slack)
   partner_x_wander: float = 0.0  # std (m) of its drift along x (OU, tau 1 s)
   trio_frac: float = 0.0  # LF2 (7-38): this share of resampled commands = the trio's circle (TRIO_R, TRIO_HZ, never zero)
+  start_ramp: float = 0.0  # LF5: s, the circle 0 -> drawn size after START_HOLD s from a reset (0 = off, the drawn size at once)
 
   def build(self, env):
     return RopeCircleCommand(self, env)

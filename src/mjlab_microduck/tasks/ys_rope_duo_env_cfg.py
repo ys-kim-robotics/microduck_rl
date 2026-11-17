@@ -160,11 +160,85 @@ def rope_timing(env, std: float = 0.26):
   return torch.where(S["t"] >= LAG_WAIT, torch.exp(-(torch.atan2(e.sin(), e.cos()) / std).square()), 0.0)
 
 
+
+# LF5 (LFPLAN 1단계): rope14@19200 (lf3_init) at 20 g in this env: the rope middle's phase minus the command clock as a function of the
+# clock (c0 + sum_k a_k cos k ph + b_k sin k ph, rad), fitted by scripts/ys_lf5_fit.py (trio's-circle envs, >= CLOCK_WAIT s after a
+# command draw). J jumps on this clock, so this is what it needs; rope_lag (LF4) is relative to the robot's own handle and missed LF3's
+# handle sliding ~50 deg off the clock (7-43).
+CLOCK_REF = (-2.4568, ((1.3418, 0.7187), (-0.1453, 0.0578), (-0.0145, -0.0397)))  # 256 envs x 24 s, 70.6k env-steps, sd around it 15.0 deg
+CLOCK_WAIT = 2.0  # s on an unchanged command before rope_clock pays (a new draw jumps the clock; the rope needs a turn or two to follow)
+
+
+def rope_clock_dev(env):
+  """(N,) rad, (N,) mask: rope middle phase about the midpoint of the two stem ends - command phase - CLOCK_REF(phase), wrapped; the
+  mask = trio's circle and CLOCK_WAIT s since the command last changed (_since_draw)."""
+  cmd, _, on = _trio(env)
+  partner = env.scene["partner"]
+  sid = env.__dict__.setdefault("_ys_partner_stem", partner.find_sites("stem_end")[0][0])
+  m = env.scene["rope"].data.body_link_pos_w[:, ROPE_MID] - 0.5 * (cmd._robot.data.site_pos_w[:, cmd._sid] + partner.data.site_pos_w[:, sid])
+  ph = cmd.phase
+  ref = torch.full_like(ph, CLOCK_REF[0])
+  for k, (a, b) in enumerate(CLOCK_REF[1], start=1):
+    ref += a * torch.cos(k * ph) + b * torch.sin(k * ph)
+  d = torch.atan2(m[:, 1], -m[:, 2]) - ph - ref
+  return torch.atan2(d.sin(), d.cos()), on & (_since_draw(env) >= CLOCK_WAIT)
+
+
+def _since_draw(env):
+  """(N,) s since the command last changed (a new draw jumps the clock phase; the start ramp changes amp). Updated once per env step
+  (keyed on common_step_counter), so several reward terms and check scripts can read it in the same step."""
+  cmd = env.command_manager.get_term("head_pose")
+  S = env.__dict__.get("_ys_clk")
+  if S is None:
+    S = env._ys_clk = {"ph": cmd.phase.clone(), "amp": cmd.amp.clone(), "t": torch.zeros_like(cmd.phase), "k": None}
+  if S["k"] != env.common_step_counter:
+    step = cmd.phase - S["ph"] - 2 * torch.pi * cmd.freq * env.step_dt
+    same = (torch.atan2(step.sin(), step.cos()).abs() < 1e-3) & (cmd.amp == S["amp"]) & (env.episode_length_buf > 1)
+    S["t"] = torch.where(same, S["t"] + env.step_dt, 0.0)
+    S["ph"], S["amp"], S["k"] = cmd.phase.clone(), cmd.amp.clone(), env.common_step_counter
+  return S["t"]
+
+
+def rope_clock(env, std: float = 0.8, fine_std: float = 0.26):
+  """LF5 (LFPLAN 1단계): 1 when the rope middle is where rope14's at 20 g is at this point of the command clock; half a wide Gaussian
+  (std rad ~46 deg: LF3 starts ~56 deg off and must still see a slope) and half a narrow one (~15 deg: J's tolerance is +-5-10 deg)."""
+  d, on = rope_clock_dev(env)
+  return torch.where(on, 0.5 * (torch.exp(-(d / std).square()) + torch.exp(-(d / fine_std).square())), 0.0)
+
+
+
+# LF6: rope14@19200 (lf3_init) at 20 g in this env: its stem end in the feet frame (y, z, m) as a function of the command clock
+# (c0 + sum_k a_k cos k ph + b_k sin k ph), fitted by scripts/ys_lf5_fit.py like CLOCK_REF. LF5 (rope_clock only) still slid: the handle
+# circle grew toward the commanded 120 mm (rope14: 114.5), dropped 14 mm and came 11 deg later, and the rope followed (+100 it).
+HANDLE_REF = ((-0.0051, ((-0.0882, -0.0800), (0.0032, -0.0018), (0.0001, -0.0000))), (0.2329, ((0.0700, -0.0861), (0.0004, -0.0008), (0.0009, -0.0008))))
+# 256 envs x 24 s, 72.5k env-steps; rope14's own spread around it: y 10.0, z 13.5 mm (sd)
+
+
+def handle_path(env, std: float = 0.03, fine_std: float = 0.015):
+  """LF6: 1 when the robot's stem end is where rope14's at 20 g is at this point of the command clock (feet-frame y-z distance; half a
+  wide Gaussian, std m, half a narrow one; rope14's own spread around the path is ~17 mm, LF5's slide ~20 mm), on the trio's circle CLOCK_WAIT s after a draw. With the stem-end distance along the rope
+  held by handle_sep, the two handle paths are pinned to rope14's 20 g ones; with the ends' motion fixed the rope's motion does not
+  depend on its mass (troposkein, LFPLAN 2절 1)."""
+  cmd, _, on = _trio(env)
+  p = hc.tip_feet(cmd._robot, cmd._sid, cmd._feet)[0]
+  e2 = torch.zeros_like(cmd.phase)
+  for j, (c0, harm) in enumerate(HANDLE_REF, start=1):
+    ref = torch.full_like(cmd.phase, c0)
+    for k, (a, b) in enumerate(harm, start=1):
+      ref += a * torch.cos(k * cmd.phase) + b * torch.sin(k * cmd.phase)
+    e2 += (p[:, j] - ref).square()
+  ok = on & (_since_draw(env) >= CLOCK_WAIT)
+  return torch.where(ok, 0.5 * (torch.exp(-e2 / std**2) + torch.exp(-e2 / fine_std**2)), 0.0)
+
+
 def make_ys_rope_duo_env_cfg(play: bool = False, stochastic: bool = False, bob: float = 1.0, span: float = SPAN, axis_z: float | None = None,
-                             sep_w: float = 0.0, trio_frac: float = 0.0, mass_in: bool = False, time_w: float = 0.0):
+                             sep_w: float = 0.0, trio_frac: float = 0.0, mass_in: bool = False, time_w: float = 0.0, clock_w: float = 0.0,
+                             start_ramp: float = 0.0, path_w: float = 0.0):
   """rope10+: resume from rope5, rope5's rewards (stay_put 2.0), real partner duck. LF2 (7-38): sep_w > 0 adds handle_sep, ramped in
   from 0, and trio_frac of the commands become the trio's circle (where handle_sep pays). LF3 (3-a, 7-39): mass_in puts the rope's mass
-  in every group's twist vx slot (ys_rope.add_mass_input), the partner's included. LF4 (7-40): time_w > 0 adds rope_timing the same way."""
+  in every group's twist vx slot (ys_rope.add_mass_input), the partner's included. LF4 (7-40): time_w > 0 adds rope_timing the same way.
+  LF5 (LFPLAN 1단계): clock_w > 0 adds rope_clock the same way; start_ramp > 0 (s): the full game's start (circle 0 for U[0, 2] s after
+  a reset, then 0 -> full over start_ramp s, RopeCircleCommandCfg.start_ramp). LF6: path_w > 0 adds handle_path the same way."""
   cfg = make_ys_rope_bob_env_cfg(play, stay=True)
   cfg.curriculum.pop("stay_put_ramp")
   cfg.rewards["stay_put"].weight = 2.0
@@ -211,6 +285,15 @@ def make_ys_rope_duo_env_cfg(play: bool = False, stochastic: bool = False, bob: 
     cfg.commands["head_pose"].trio_frac = trio_frac
     cfg.rewards["rope_timing"] = RewardTermCfg(func=rope_timing, weight=0.0)
     cfg.curriculum["rope_timing_ramp"] = CurriculumTermCfg(func=ramp_weight, params={"reward_name": "rope_timing", "stages": [(10, time_w / 2), (30, time_w)]})
+  if clock_w > 0:
+    cfg.commands["head_pose"].trio_frac = trio_frac
+    cfg.rewards["rope_clock"] = RewardTermCfg(func=rope_clock, weight=0.0)
+    cfg.curriculum["rope_clock_ramp"] = CurriculumTermCfg(func=ramp_weight, params={"reward_name": "rope_clock", "stages": [(10, clock_w / 2), (30, clock_w)]})
+  if path_w > 0:
+    cfg.commands["head_pose"].trio_frac = trio_frac
+    cfg.rewards["handle_path"] = RewardTermCfg(func=handle_path, weight=0.0)
+    cfg.curriculum["handle_path_ramp"] = CurriculumTermCfg(func=ramp_weight, params={"reward_name": "handle_path", "stages": [(10, path_w / 2), (30, path_w)]})
+  cfg.commands["head_pose"].start_ramp = start_ramp
   # partner down: end the episode as a timeout (bootstrapped, no fall penalty for the robot)
   fell = copy.deepcopy(cfg.terminations["fell_over"])
   fell.params = {**fell.params, "asset_cfg": SceneEntityCfg("partner")}
