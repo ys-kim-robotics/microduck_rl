@@ -502,6 +502,14 @@ for _id, _pw, _cw in (("LF6", 6.0, 4.0), ("LF6s", 12.0, 8.0)):  # LFPLAN 1단계
       runner_cls=YsSelfPlayRunner,
   )
 
+register_mjlab_task(  # 7-45 LF7: LF6s + the rope middle's path pinned to rope14's 20 g one (rope_path)
+    task_id="Mjlab-YsRopeLF7-Flat-MicroDuck",
+    env_cfg=make_ys_rope_duo_env_cfg(span=0.60, sep_w=2.0, trio_frac=0.5, mass_in=True, clock_w=8.0, start_ramp=1.0, path_w=12.0, rope_w=8.0),
+    play_env_cfg=make_ys_rope_duo_env_cfg(play=True, span=0.60, sep_w=2.0, trio_frac=0.5, mass_in=True, clock_w=8.0, start_ramp=1.0, path_w=12.0, rope_w=8.0),
+    rl_cfg=YsRopeRlCfg,
+    runner_cls=YsSelfPlayRunner,
+)
+
 from .ys_jump_env_cfg import YsJumpRlCfg, make_ys_jump_env_cfg
 
 register_mjlab_task(
@@ -629,7 +637,8 @@ register_mjlab_task(
 # left-landing beeps (ys_beat) once the jumper is in: no camera, its motion unchanged (beat_need: the camera
 # added wobble, the beeps hold the clock against drift and skipped ticks). YS_BEAT_FOLLOWER=<F1> YS_BEAT_CAM=1:
 # the camera follower F1 instead
-_bfol = _os.environ.get("YS_BEAT_FOLLOWER", "logs/rsl_rl/ys_rope/2026-11-03_23-03-17_rope14_short/model_19200.pt")
+# 7-45: the follower defaults to the leader's checkpoint (YS_TURNER_CKPT): L and F are one pair (7-41 / 7-44 ran a new L with a rope14 F)
+_bfol = _os.environ.get("YS_BEAT_FOLLOWER", _os.environ.get("YS_TURNER_CKPT", "logs/rsl_rl/ys_rope/2026-11-03_23-03-17_rope14_short/model_19200.pt"))
 _bcam = _os.environ.get("YS_BEAT_CAM", "0") == "1"
 register_mjlab_task(
     task_id="Mjlab-YsTrioJumpBeat-Flat-MicroDuck",

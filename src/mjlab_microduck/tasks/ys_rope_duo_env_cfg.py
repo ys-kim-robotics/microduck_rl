@@ -231,9 +231,45 @@ def handle_path(env, std: float = 0.03, fine_std: float = 0.015):
   return torch.where(ok, 0.5 * (torch.exp(-e2 / std**2) + torch.exp(-e2 / fine_std**2)), 0.0)
 
 
+# LF7 (7-45): rope14@19200 (lf3_init) at 20 g in this env: the rope middle's sideways offset from the midpoint of the two stem ends (world
+# y) and its height above the floor (m) against the command clock (c0 + 6 harmonics: it lies flat on the floor for ~90 deg), fitted by
+# scripts/ys_lf5_fit.py. LF6s matched the rope's angle (rope_clock) and its own handle path, yet its rope lay on the floor a shorter part
+# of the turn and swept toward J's side; J (trained beside rope14's rope) stepped on it: 57 -> 4% in the full game (7-45).
+ROPE_REF = ((-0.0364, ((0.0100, -0.0491), (-0.1057, 0.0277), (0.0003, 0.0130), (0.0004, -0.0072), (0.0016, -0.0003), (0.0013, 0.0016))), (0.1468, ((0.1376, -0.1627), (-0.0190, -0.0820), (-0.0119, 0.0003), (0.0016, 0.0048), (-0.0017, -0.0004), (0.0010, -0.0021))))
+# 256 envs x 24 s, 63.4k env-steps; rope14's own spread around it: y 23.9, z 27.1 mm (sd); it lies below 8 mm 90 deg of a turn
+
+
+def _fourier(ref, ph):
+  c0, harm = ref
+  out = torch.full_like(ph, c0)
+  for k, (a, b) in enumerate(harm, start=1):
+    out += a * torch.cos(k * ph) + b * torch.sin(k * ph)
+  return out
+
+
+def rope_mid_yz(env):
+  """(N, 2) m: the rope middle's world-y offset from the midpoint of the two stem ends, and its height above the floor."""
+  cmd = env.command_manager.get_term("head_pose")
+  partner = env.scene["partner"]
+  sid = env.__dict__.setdefault("_ys_partner_stem", partner.find_sites("stem_end")[0][0])
+  r = env.scene["rope"].data.body_link_pos_w[:, ROPE_MID]
+  y0 = 0.5 * (cmd._robot.data.site_pos_w[:, cmd._sid, 1] + partner.data.site_pos_w[:, sid, 1])
+  return torch.stack([r[:, 1] - y0, r[:, 2] - env.scene.env_origins[:, 2]], 1)
+
+
+def rope_path(env, std: float = 0.05, fine_std: float = 0.03):
+  """LF7: 1 when the rope middle is where rope14's at 20 g is at this point of the command clock (sideways offset and height above the
+  floor; half a wide Gaussian, std m, half a narrow one), on the trio's circle CLOCK_WAIT s after a draw."""
+  cmd, _, on = _trio(env)
+  m = rope_mid_yz(env)
+  e2 = sum((m[:, j] - _fourier(ref, cmd.phase)).square() for j, ref in enumerate(ROPE_REF))
+  ok = on & (_since_draw(env) >= CLOCK_WAIT)
+  return torch.where(ok, 0.5 * (torch.exp(-e2 / std**2) + torch.exp(-e2 / fine_std**2)), 0.0)
+
+
 def make_ys_rope_duo_env_cfg(play: bool = False, stochastic: bool = False, bob: float = 1.0, span: float = SPAN, axis_z: float | None = None,
                              sep_w: float = 0.0, trio_frac: float = 0.0, mass_in: bool = False, time_w: float = 0.0, clock_w: float = 0.0,
-                             start_ramp: float = 0.0, path_w: float = 0.0):
+                             start_ramp: float = 0.0, path_w: float = 0.0, rope_w: float = 0.0):
   """rope10+: resume from rope5, rope5's rewards (stay_put 2.0), real partner duck. LF2 (7-38): sep_w > 0 adds handle_sep, ramped in
   from 0, and trio_frac of the commands become the trio's circle (where handle_sep pays). LF3 (3-a, 7-39): mass_in puts the rope's mass
   in every group's twist vx slot (ys_rope.add_mass_input), the partner's included. LF4 (7-40): time_w > 0 adds rope_timing the same way.
@@ -293,6 +329,10 @@ def make_ys_rope_duo_env_cfg(play: bool = False, stochastic: bool = False, bob: 
     cfg.commands["head_pose"].trio_frac = trio_frac
     cfg.rewards["handle_path"] = RewardTermCfg(func=handle_path, weight=0.0)
     cfg.curriculum["handle_path_ramp"] = CurriculumTermCfg(func=ramp_weight, params={"reward_name": "handle_path", "stages": [(10, path_w / 2), (30, path_w)]})
+  if rope_w > 0:  # LF7
+    cfg.commands["head_pose"].trio_frac = trio_frac
+    cfg.rewards["rope_path"] = RewardTermCfg(func=rope_path, weight=0.0)
+    cfg.curriculum["rope_path_ramp"] = CurriculumTermCfg(func=ramp_weight, params={"reward_name": "rope_path", "stages": [(10, rope_w / 2), (30, rope_w)]})
   cfg.commands["head_pose"].start_ramp = start_ramp
   # partner down: end the episode as a timeout (bootstrapped, no fall penalty for the robot)
   fell = copy.deepcopy(cfg.terminations["fell_over"])

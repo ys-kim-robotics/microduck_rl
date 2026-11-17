@@ -40,7 +40,7 @@ from mjlab_microduck.tasks.ys_rope_env_cfg import STEM_END_NOM, STEM_LEN, make_y
 
 TURNER_CKPT = __import__("os").environ.get("YS_TURNER_CKPT", "logs/rsl_rl/ys_rope/2026-11-03_23-03-17_rope14_short/model_19200.pt")  # 7-14: YS_TURNER_CKPT
 SPAN = 0.60  # rope14
-TURNER_AMP = 0.12 / hc.TIP_M_PER_RAD  # the duo evals' 12 cm circle
+TURNER_AMP = float(__import__("os").environ.get("YS_TURNER_R", "0.12")) / hc.TIP_M_PER_RAD  # the duo evals' 12 cm circle (7-45: YS_TURNER_R m, a probe)
 DELTA0 = math.radians(60)  # jumper clock - turner phase (ys_trio sweep, side6 facing -x)
 JUMPER_Y = 0.08  # ys_trio's spot y -80 mm, in the rotated frame the turners sit at -0.08 from the jumper
 FOOT_BANDS = ((0.020, 0.064), (-0.065, -0.018))  # (left, right) sole y extents, jumper frame (side.py)
