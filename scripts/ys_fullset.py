@@ -69,6 +69,8 @@ CAMLAG = os.environ.get("CAMFIX_LAG")  # policy steps: the camera fix takes ever
 ROPELOCK = [float(v) for v in os.environ["ROPELOCK"].split(",")] if os.environ.get("ROPELOCK") else None  # 7-47: "target,gain[,rmax[,spot]]" (deg, per pass, deg/s, deg): an
 # oracle command layer over the frozen L·F. Each time the rope's bottom passes the spot's line (true rope, below 200 mm), J's clock phase then is compared
 # with target and the turners' shared clock offset (_ys_delta, both turners) is moved by -gain x the error, slewed at <= rmax. J does not know (as CLOCKOFF)
+SNAPLF = os.environ.get("SNAPLF")  # "1" both, "yaw" headings only, "pos" places only; 7-47 (oracle, eval only): when F stops (walk-out phase 7), L and F are put on their places exactly (xy, heading as
+# meant), joints and speeds kept; the rope moved by the two stem ends' mean shift (the rest pulls through its end joints). DEPLOY 4-6's share now
 if os.environ.get("JWAITMIN"): T.ENTER_YMIN = float(os.environ["JWAITMIN"])  # 7-47 (J's procedure, eval only): J waits >= this far (m; 0.12 trained)
 ENTRYOFF = [float(v) for v in os.environ["ENTRYOFF"].split(",")] if os.environ.get("ENTRYOFF") else None  # 7-47: "deg,t0,t1": the turners' clock offset moves
 # by deg (on top of CLOCKOFF; negative = earlier) from J's set-off + t0 to + t1 s, slewed at 90 deg/s: the rope meets J's first jump in (J does not know)
@@ -345,7 +347,7 @@ def episode(on_step=None):
   got, gerr = torch.zeros(N, 2, dtype=torch.bool, device=dev), torch.full((N, 2), math.nan, device=dev)
   z = lambda: torch.zeros(N, device=dev)
   E = {"y0": z(), "ph": z(), "side": z(), "d_prev": z(), "d": z(), "mode": z().long(), "fw": z().bool(), "go": z().bool(), "near": z().bool(), "t": torch.full((N,), math.inf, device=dev),
-       "drift": torch.zeros(N, 2, device=dev), "belief": torch.zeros(N, 3, device=dev), "yerr": torch.zeros(N, device=dev), "corr": torch.zeros(N, 2, device=dev), "hb": torch.zeros(N, 50, 73, device=dev)}
+       "drift": torch.zeros(N, 2, device=dev), "belief": torch.zeros(N, 3, device=dev), "yerr": torch.zeros(N, device=dev), "corr": torch.zeros(N, 2, device=dev), "hb": torch.zeros(N, 50, 73, device=dev), "snap": torch.zeros(N, dtype=torch.bool, device=dev)}
   if GYROKF: E.update(kb=torch.zeros(N, device=dev), kP=torch.full((N,), GYROKF[0] ** 2, device=dev), kp=torch.full((N,), math.nan, device=dev))
   if BELIEF[0] or BELIEF[1]:  # check 4: a fixed belief error per game (position: random direction; heading: random sign)
     a_ = torch.rand(N, device=dev) * 2 * math.pi; sg = torch.where(torch.rand(N, device=dev) < 0.5, -1.0, 1.0)
@@ -404,6 +406,22 @@ def episode(on_step=None):
     re = env.episode_length_buf == 0; M["dead"] = torch.where(re & (M["dead"] < 0), k, M["dead"]); alive = M["dead"] < 0  # a turner fell: restarted
     if not NOWALK:
       SC.walkout_post(env, WS, EQI, REL, re, got, gerr)
+      if SNAPLF and (sn_ := alive & (WS["ph"] == 7) & (WS["still"] >= 0.3) & ~E["snap"]).any():  # both still 0.3 s (F coasts after its stop)
+        ii = sn_.nonzero()[:, 0]; dsh = 0.0; sL_ = None
+        for w in ("turner", "partner"):
+          e_ = env.scene[w]; p_, q_ = e_.data.root_link_pos_w[ii].clone(), e_.data.root_link_quat_w[ii].clone()
+          h_ = T._wrap(WS["yaw0"][w][ii] - T._yaw(e_)[ii]) / 2 * float(SNAPLF in ("1", "yaw")); qz = torch.stack([h_.cos(), torch.zeros_like(h_), torch.zeros_like(h_), h_.sin()], 1)
+          w0, x0, y0, z0 = qz.unbind(-1); w1, x1, y1, z1 = q_.unbind(-1)  # qz * q_: the yaw error taken out, tilt kept
+          qn = torch.stack([w0 * w1 - x0 * x1 - y0 * y1 - z0 * z1, w0 * x1 + x0 * w1 + y0 * z1 - z0 * y1, w0 * y1 - x0 * z1 + y0 * w1 + z0 * x1, w0 * z1 + x0 * y1 - y0 * x1 + z0 * w1], 1)
+          rq_ = quat_apply(qn, REL[w].expand(len(ii), 3)); pn = p_.clone()
+          if SNAPLF == "yaw": pass  # turned about its own root
+          elif w == "turner": pn[:, :2] = WS["spot"][w][ii]; sL_ = pn + rq_
+          else:  # F's stem end 0.60 m (rope14's span) from L's, along the line between the two places' stem ends
+            u_ = sL_[:, :2] - (pn + rq_)[:, :2]; u_ = u_ / u_.norm(dim=-1, keepdim=True); pn[:, :2] = sL_[:, :2] - (T.SPAN + 0.016) * u_ - rq_[:, :2]  # +16 mm: the stem ends sit that much closer once standing (16 games, gap -16 mm)
+          dsh = dsh + 0.5 * ((pn + rq_) - (p_ + quat_apply(q_, REL[w].expand(len(ii), 3))))
+          e_.write_root_state_to_sim(torch.cat([pn, qn, e_.data.root_link_lin_vel_w[ii], e_.data.root_link_ang_vel_w[ii]], 1), ii)
+        rp_ = env.scene["rope"]; rs_ = torch.cat([rp_.data.root_link_pos_w[ii] + dsh, rp_.data.root_link_quat_w[ii], torch.zeros(len(ii), 6, device=dev)], 1)
+        rp_.write_root_state_to_sim(rs_, ii); E["snap"][ii] = True
       bf = alive & ~gerr.isnan().any(1) & ~got.all(1)  # 7-15 bug: a beak missed its handle (the rope stays on the holder): L·F's failure, as a fall
       M["dead"][bf] = k; M["bite"] |= bf; alive &= ~bf
     prev = env.__dict__.get("_ys_spot_rel"); tru = SC.spot_from_turners(env, REL)  # J lines up on the rope it sees, kept from its set-off
