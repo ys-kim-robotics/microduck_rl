@@ -69,7 +69,7 @@ CAMLAG = os.environ.get("CAMFIX_LAG")  # policy steps: the camera fix takes ever
 ROPELOCK = [float(v) for v in os.environ["ROPELOCK"].split(",")] if os.environ.get("ROPELOCK") else None  # 7-47: "target,gain[,rmax[,spot]]" (deg, per pass, deg/s, deg): an
 # oracle command layer over the frozen L·F. Each time the rope's bottom passes the spot's line (true rope, below 200 mm), J's clock phase then is compared
 # with target and the turners' shared clock offset (_ys_delta, both turners) is moved by -gain x the error, slewed at <= rmax. J does not know (as CLOCKOFF)
-SNAPLF = os.environ.get("SNAPLF")  # "1" both, "yaw" headings only, "pos" places only; 7-47 (oracle, eval only): when F stops (walk-out phase 7), L and F are put on their places exactly (xy, heading as
+SNAPLF = os.environ.get("SNAPLF")  # "1" both, "yaw" headings only, "pos" places only, "face" each turned about its stem end to face the other; 7-47 (oracle, eval only): when F stops (walk-out phase 7), L and F are put on their places exactly (xy, heading as
 # meant), joints and speeds kept; the rope moved by the two stem ends' mean shift (the rest pulls through its end joints). DEPLOY 4-6's share now
 if os.environ.get("JWAITMIN"): T.ENTER_YMIN = float(os.environ["JWAITMIN"])  # 7-47 (J's procedure, eval only): J waits >= this far (m; 0.12 trained)
 ENTRYOFF = [float(v) for v in os.environ["ENTRYOFF"].split(",")] if os.environ.get("ENTRYOFF") else None  # 7-47: "deg,t0,t1": the turners' clock offset moves
@@ -408,7 +408,16 @@ def episode(on_step=None):
       SC.walkout_post(env, WS, EQI, REL, re, got, gerr)
       if SNAPLF and (sn_ := alive & (WS["ph"] == 7) & (WS["still"] >= 0.3) & ~E["snap"]).any():  # both still 0.3 s (F coasts after its stop)
         ii = sn_.nonzero()[:, 0]; dsh = 0.0; sL_ = None
-        for w in ("turner", "partner"):
+        if SNAPLF == "face":  # each turned about its own stem end to face the other's exactly (the gap as walked, the rope untouched)
+          st_ = {w: env.scene[w].data.root_link_pos_w[ii] + quat_apply(env.scene[w].data.root_link_quat_w[ii], REL[w].expand(len(ii), 3)) for w in ("turner", "partner")}
+          ax_ = torch.atan2(*(st_["turner"] - st_["partner"])[:, :2].unbind(-1)[::-1])
+          for w, yt_ in (("turner", ax_ + math.pi), ("partner", ax_)):
+            e_ = env.scene[w]; q_ = e_.data.root_link_quat_w[ii].clone(); h_ = T._wrap(yt_ - T._yaw(e_)[ii]) / 2
+            w0, x0, y0, z0 = h_.cos(), 0 * h_, 0 * h_, h_.sin(); w1, x1, y1, z1 = q_.unbind(-1)
+            qn = torch.stack([w0 * w1 - x0 * x1 - y0 * y1 - z0 * z1, w0 * x1 + x0 * w1 + y0 * z1 - z0 * y1, w0 * y1 - x0 * z1 + y0 * w1 + z0 * x1, w0 * z1 + x0 * y1 - y0 * x1 + z0 * w1], 1)
+            e_.write_root_state_to_sim(torch.cat([st_[w] - quat_apply(qn, REL[w].expand(len(ii), 3)), qn, e_.data.root_link_lin_vel_w[ii], e_.data.root_link_ang_vel_w[ii]], 1), ii)
+          E["snap"][ii] = True
+        for w in (("turner", "partner") if SNAPLF != "face" else ()):
           e_ = env.scene[w]; p_, q_ = e_.data.root_link_pos_w[ii].clone(), e_.data.root_link_quat_w[ii].clone()
           h_ = T._wrap(WS["yaw0"][w][ii] - T._yaw(e_)[ii]) / 2 * float(SNAPLF in ("1", "yaw")); qz = torch.stack([h_.cos(), torch.zeros_like(h_), torch.zeros_like(h_), h_.sin()], 1)
           w0, x0, y0, z0 = qz.unbind(-1); w1, x1, y1, z1 = q_.unbind(-1)  # qz * q_: the yaw error taken out, tilt kept
@@ -420,6 +429,7 @@ def episode(on_step=None):
             u_ = sL_[:, :2] - (pn + rq_)[:, :2]; u_ = u_ / u_.norm(dim=-1, keepdim=True); pn[:, :2] = sL_[:, :2] - (T.SPAN + 0.016) * u_ - rq_[:, :2]  # +16 mm: the stem ends sit that much closer once standing (16 games, gap -16 mm)
           dsh = dsh + 0.5 * ((pn + rq_) - (p_ + quat_apply(q_, REL[w].expand(len(ii), 3))))
           e_.write_root_state_to_sim(torch.cat([pn, qn, e_.data.root_link_lin_vel_w[ii], e_.data.root_link_ang_vel_w[ii]], 1), ii)
+        if SNAPLF == "face": dsh = torch.zeros(len(ii), 3, device=dev)
         rp_ = env.scene["rope"]; rs_ = torch.cat([rp_.data.root_link_pos_w[ii] + dsh, rp_.data.root_link_quat_w[ii], torch.zeros(len(ii), 6, device=dev)], 1)
         rp_.write_root_state_to_sim(rs_, ii); E["snap"][ii] = True
       bf = alive & ~gerr.isnan().any(1) & ~got.all(1)  # 7-15 bug: a beak missed its handle (the rope stays on the holder): L·F's failure, as a fall
