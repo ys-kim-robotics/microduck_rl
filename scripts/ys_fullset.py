@@ -66,6 +66,13 @@ JYAW = [math.radians(float(v)) for v in os.environ["JYAW"].split(",")] if os.env
 # sign per game; its odometry and camera fix get the trunk quaternion turned by that, its turn command and its body-frame position command use it
 LFYAW = math.radians(float(os.environ.get("LFYAW", "0")))  # deg/s: L's and F's gyro-heading drift (random sign each) from the reset: their walk-out turns and walks (and LFODO)
 CAMLAG = os.environ.get("CAMFIX_LAG")  # policy steps: the camera fix takes every frame as this old (a set latency) instead of the frame's true lag
+ROPELOCK = [float(v) for v in os.environ["ROPELOCK"].split(",")] if os.environ.get("ROPELOCK") else None  # 7-47: "target,gain[,rmax[,spot]]" (deg, per pass, deg/s, deg): an
+# oracle command layer over the frozen L·F. Each time the rope's bottom passes the spot's line (true rope, below 200 mm), J's clock phase then is compared
+# with target and the turners' shared clock offset (_ys_delta, both turners) is moved by -gain x the error, slewed at <= rmax. J does not know (as CLOCKOFF)
+if os.environ.get("JWAITMIN"): T.ENTER_YMIN = float(os.environ["JWAITMIN"])  # 7-47 (J's procedure, eval only): J waits >= this far (m; 0.12 trained)
+ENTRYOFF = [float(v) for v in os.environ["ENTRYOFF"].split(",")] if os.environ.get("ENTRYOFF") else None  # 7-47: "deg,t0,t1": the turners' clock offset moves
+# by deg (on top of CLOCKOFF; negative = earlier) from J's set-off + t0 to + t1 s, slewed at 90 deg/s: the rope meets J's first jump in (J does not know)
+LOCK_J = os.environ.get("LOCK_J")  # with ROPELOCK: "1" the crossing under J once it is in (the spot's line before), "arr" only once J is in
 LEAR = os.environ.get("LEAR") == "1"  # L starts its clock on J's start sound with its own error by ear (ys_beat CAL_SD + JIT, one duck); J does not know
 SPOTNOM = os.environ.get("SPOTNOM") == "1"  # J's spot and rope axis = where the turners were meant to stand (their walk-out targets), not where they stand
 SPOTLF = os.environ.get("SPOTLF") == "1"  # DEPLOY 4-12 (STAGES 7-40): J's spot and rope axis from L's and F's own position / heading estimates (LFODO, LFYAW),
@@ -140,7 +147,7 @@ if CLIP:  # deploy-time fix (no training): J's PD targets kept inside its joint 
     _jt._processed_actions[:] = torch.where((_sel[None] & WAITM[:, None]) if CLIP == "wait" else _sel[None], c, p)
   _jt.process_actions = _clipped
 SI, SJ = tu.find_sites("stem_end")[0][0], pa.find_sites("stem_end")[0][0]
-KSTOP = int(round(STOP_DELAY / dt)); DIAG = os.environ.get("DIAG"); TR = []; OB = [] if os.environ.get("OBSLOG") == "1" else None  # OBSLOG=1 (with DIAG, 7-26 memory probe): + ob, J's
+KSTOP = int(round(STOP_DELAY / dt)); DIAG = os.environ.get("DIAG"); TR = []; OB = [] if os.environ.get("OBSLOG") == "1" else None; OBT = [] if os.environ.get("TOBSLOG") == "1" else None  # OBSLOG=1 (with DIAG, 7-26 memory probe): + ob, J's
 # actor observation after every step (steps x N x 73, what its policy is given next). DIAG=<npz>: per-step J touch / down / xy / speed, walk phase, amp, z, sole
 torch.manual_seed(SEED); torch.cuda.manual_seed_all(SEED)
 with torch.inference_mode():
@@ -193,7 +200,7 @@ def hook(c):
   if SPOTNOM: sr = e["spotnom"]
   sr = sr + e["belief"]  # BELIEF: the spot J thinks the turners make (0 unless set)
   th = sr[:, 2]; cs, sn = th.cos(), th.sin()
-  dl = T.DELTA0 if (CLOCKOFF or LEAR) else env.__dict__.get("_ys_delta", T.DELTA0)  # CLOCKOFF / LEAR: J sets off on its own clock
+  dl = T.DELTA0 if (CLOCKOFF or LEAR or ROPELOCK or ENTRYOFF) else env.__dict__.get("_ys_delta", T.DELTA0)  # CLOCKOFF / LEAR: J sets off on its own clock
   e["go"] |= (t >= e["t"]) & (torch.remainder(c.phase - dl - e["ph"], 2 * math.pi) < 2 * math.pi * c.freq.abs() * dt)
   y = torch.where(e["go"], 0.0, e["y0"])
   d = (sr[:, :2] - (rob.data.root_link_pos_w[:, :2] - env.scene.env_origins[:, :2] - (e["drift"] if ODO else 0.0))).norm(dim=-1); e["d"] = d
@@ -344,6 +351,10 @@ def episode(on_step=None):
     a_ = torch.rand(N, device=dev) * 2 * math.pi; sg = torch.where(torch.rand(N, device=dev) < 0.5, -1.0, 1.0)
     E["belief"] = torch.stack([BELIEF[0] / 100 * a_.cos(), BELIEF[0] / 100 * a_.sin(), sg * math.radians(BELIEF[1])], 1)
   if CLOCKOFF: env._ys_delta = torch.full((N,), T.DELTA0 + math.radians(float(CLOCKOFF)), device=dev)  # check 3: the rope runs late
+  if ENTRYOFF: env._ys_delta = torch.full((N,), T.DELTA0 + math.radians(float(CLOCKOFF or 0)), device=dev)
+  if ROPELOCK:
+    env._ys_delta = torch.full((N,), T.DELTA0 + math.radians(float(CLOCKOFF or 0)), device=dev); E["dtgt"] = env._ys_delta.clone()
+    E["ly"] = torch.full((N,), math.nan, device=dev); E["npass"] = torch.zeros(N, dtype=torch.long, device=dev); E["klast"] = torch.full((N,), -100, dtype=torch.long, device=dev)
   if LEAR: env._ys_delta = T.DELTA0 + torch.as_tensor(B.OMEGA * math.hypot(B.CAL_SD, B.JIT) * _G4.standard_normal(N), dtype=torch.float32, device=dev)
   if SPOTNOM:  # spot_from_turners on L's and F's walk-out targets (WS spot, yaw0): where the floor plan puts J's spot
     ctr = {w: WS["spot"][w] + torch.stack([WS["yaw0"][w].cos() * REL[w][0] - WS["yaw0"][w].sin() * REL[w][1],
@@ -401,6 +412,24 @@ def episode(on_step=None):
     env._ys_center_hook = hook
     sr = env._ys_spot_rel
     m = alive & (M["start"] == k); M["spot"] = torch.where(m[:, None], torch.stack([1000 * sr[:, 0], 1000 * sr[:, 1], torch.rad2deg(sr[:, 2])], 1), M["spot"])
+    if ENTRYOFF:
+      on_ = (M["go"] >= 0) & (k - M["go"] >= int(ENTRYOFF[1] / dt)) & (k - M["go"] < int(ENTRYOFF[2] / dt))
+      tg_ = T.DELTA0 + math.radians(float(CLOCKOFF or 0)) + math.radians(ENTRYOFF[0]) * on_.float()
+      env._ys_delta = env._ys_delta + (tg_ - env._ys_delta).clamp(-math.radians(90) * dt, math.radians(90) * dt)
+    if ROPELOCK:  # 7-47: the rope's bottom at the true spot's line, from 1.5 s after the start call
+      sw_ = tru[:, :2] + env.scene.env_origins[:, :2]
+      if LOCK_J: sw_ = torch.where((M["arr"] >= 0)[:, None], rob.data.root_link_pos_w[:, :2], sw_)  # where J stands once it is in (J's position error moves the crossing)
+      yz_ = T.rope_section(env.scene["rope"].data.body_link_pos_w, sw_[:, 0]); y_ = yz_[:, 0] - sw_[:, 1]
+      # J's clock at the crossing: interpolated between the two steps (a step is 9 deg)
+      # the bottom passes +y -> -y (J's frame); one per turn (0.4 s dead time); |error| < 60 deg once 3 are in (90 before): a light rope lying on the floor
+      # crosses the line back and forth, and a lock fed those wandered off (20 g, 5-19%)
+      tg_ = math.radians(ROPELOCK[0]) + math.radians(ROPELOCK[3] if len(ROPELOCK) > 3 else 0.0) * ((M["arr"] < 0) | (LOCK_J is None)).float()  # 4th: added at the spot's line
+      er_ = T._wrap(cmd.phase - (y_ / (y_ - E["ly"])).clamp(0, 1).nan_to_num(0.0) * B.OMEGA * dt - tg_)
+      x_ = alive & (M["start"] >= 0) & (k >= M["start"] + int(1.5 / dt)) & (M["call"] < 0) & ((M["arr"] >= 0) | (LOCK_J != "arr")) & (E["ly"] > 0) & (y_ <= 0) & (yz_[:, 1] < 0.2)
+      x_ &= (k - E["klast"] > 20) & (er_.abs() < torch.where(E["npass"] >= 3, math.radians(60), math.radians(90)))  # J's end call: hold
+      E["dtgt"] = torch.where(x_, E["dtgt"] - ROPELOCK[1] * er_, E["dtgt"]); E["npass"] += x_.long(); E["klast"] = torch.where(x_, k, E["klast"])
+      E["lyz"] = torch.stack([y_, yz_[:, 1]], 1); E["ly"] = y_; r_ = math.radians(ROPELOCK[2] if len(ROPELOCK) > 2 else 90.0) * dt
+      env._ys_delta = env._ys_delta + (E["dtgt"] - env._ys_delta).clamp(-r_, r_)
     if SPOTLF: M["spottru"] = torch.where(m[:, None], torch.stack([1000 * tru[:, 0], 1000 * tru[:, 1], torch.rad2deg(tru[:, 2])], 1), M["spottru"])
     if m.any():  # the turners at the call: stem ends apart minus rope14's 0.60 m (mm), L's and F's yaw vs facing each other along F->L (deg)
       ax_ = sr[:, 2]; yl = torch.rad2deg(T._wrap(T._yaw(tu) - ax_ - math.pi)); yf = torch.rad2deg(T._wrap(T._yaw(pa) - ax_))
@@ -426,13 +455,14 @@ def episode(on_step=None):
     if DIAG: TR.append(torch.stack([rs["touch"].float(), down.float(), *(rob.data.root_link_pos_w[:, :2] - env.scene.env_origins[:, :2]).T, rob.data.root_link_lin_vel_w[:, :2].norm(dim=-1),
                                     WS["ph"].float(), env._ys_amp, rob.data.root_link_pos_w[:, 2], (J.foot_clearance(rob, cmd._sole) + J.FOOT_Z0).amin(-1),
                                     torch.atan2(*T.rope_phase_obs(env).unbind(-1)[::-1]), T._wrap(cmd.phase - env.__dict__.get("_ys_delta", T.DELTA0)), *E["drift"].T,
-                                    *(T.rope_section(env.scene["rope"].data.body_link_pos_w, rob.data.root_link_pos_w[:, 0]) - torch.stack([rob.data.root_link_pos_w[:, 1], torch.zeros_like(rob.data.root_link_pos_w[:, 1])], 1)).T, *E["corr"].T], 1))  # + rope angle - clock, leader phase, 7-15: odometry error xy (true - estimate), 7-27: the correction in use (cols 15:17)
+                                    *(T.rope_section(env.scene["rope"].data.body_link_pos_w, rob.data.root_link_pos_w[:, 0]) - torch.stack([rob.data.root_link_pos_w[:, 1], torch.zeros_like(rob.data.root_link_pos_w[:, 1])], 1)).T, *E["corr"].T, torch.as_tensor(env.__dict__.get("_ys_delta", T.DELTA0), device=dev).expand(N), *(E["lyz"].T if ROPELOCK else ())], 1))  # col 17 (7-47): the turners' clock offset delta (rad)  # + rope angle - clock, leader phase, 7-15: odometry error xy (true - estimate), 7-27: the correction in use (cols 15:17)
     if DIAG and OB is not None: OB.append(obs["actor"].cpu().numpy())
+    if DIAG and OBT is not None: OBT.append(torch.cat([env.obs_buf["turner"][:, :48], env.obs_buf["partner"][:, :48]], 1).half().cpu().numpy())  # 7-47 TOBSLOG
     if on_step is not None and on_step(k, M): break
     if on_step is None and (~alive | ((M["call"] >= 0) & (k > M["call"] + KSTOP + int(AFTER / dt)))).all(): break
   M["k_end"] = k
   if DIAG: np.savez(DIAG, tr=torch.stack(TR).cpu().numpy(), jdown=M["jdown"].cpu().numpy(), start=M["start"].cpu().numpy(), go=M["go"].cpu().numpy(), y0=E["y0"].cpu().numpy(),
-                   arr=M["arr"].cpu().numpy(), call=M["call"].cpu().numpy(), spot=env._ys_spot_rel.cpu().numpy(), **({"ob": np.stack(OB)} if OB else {}))  # 7-14: + arrival, end call, the spot (m, rad)
+                   arr=M["arr"].cpu().numpy(), call=M["call"].cpu().numpy(), spot=env._ys_spot_rel.cpu().numpy(), **({"ob": np.stack(OB)} if OB else {}), **({"obt": np.stack(OBT)} if OBT else {}))  # 7-14: + arrival, end call, the spot (m, rad)
   return M
 
 
@@ -459,6 +489,7 @@ def records(M):
     if GYROKF: r["kb_dps"] = round(math.degrees(float(E["kb"][n])), 3)  # 4-a(i): the filter's bias estimate
     if CAMFIX and WAITLOOK == "LF": r["fseen"] = [None if _CF.AF[n] is None else [round(1000 * float(v), 1) for v in _CF.AF[n]],
                                                  None if _CF.AL[n] is None else [round(1000 * float(v), 1) for v in _CF.AL[n]]]  # F's / L's centre fixed while J waited (mm)  # part 4 checks: what each knob drew / did in this game
+    if ROPELOCK: r["lock"] = [round(math.degrees(float(env._ys_delta[n] - T.DELTA0)), 2), int(E["npass"][n])]  # the offset it ended on (deg, as CLOCKOFF), passes used
     if LEAR: r["lear_deg"] = round(math.degrees(float(env._ys_delta[n] - T.DELTA0)), 2)
     if LFYAW: r["lfyaw_deg"] = [round(math.degrees(float(SC.YAW(env, w)[n])), 2) for w in ("turner", "partner")]
     if SPOTNOM and ks >= 0: r["spotnom"] = [round(float(g["spot"][n][0] - 1000 * E["spotnom"][n, 0]), 1), round(float(g["spot"][n][1] - 1000 * E["spotnom"][n, 1]), 1),
