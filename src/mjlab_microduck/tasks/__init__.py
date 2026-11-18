@@ -699,3 +699,14 @@ register_mjlab_task(
     rl_cfg=YsTrioJumpBcRlCfg,
     runner_cls=MicroduckOnPolicyRunner,
 )
+
+# stage 7-46 2단계 (user 2026-11-18): L·F learn inside J's training scene with J frozen (YS_LF_J_CKPT); rsl_rl sees the turner
+from .ys_trio_lf_env_cfg import YsTrioLfRlCfg, YsTrioLfRunner, make_ys_trio_lf_env_cfg
+
+register_mjlab_task(
+    task_id="Mjlab-YsTrioLF-Flat-MicroDuck",
+    env_cfg=make_ys_trio_lf_env_cfg(),
+    play_env_cfg=make_ys_trio_lf_env_cfg(play=True),
+    rl_cfg=YsTrioLfRlCfg,
+    runner_cls=YsTrioLfRunner,
+)
