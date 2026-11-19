@@ -270,11 +270,17 @@ class TurnerAction(JointPositionAction):
       c = walk[m].clone()
       if self.cfg.mirror:  # the obs is mirrored: so are the lateral / turning command slots
         c[:, [1, 2, 5, 6, 8, 10, 12]] *= -1
-      a = a.clone(); a[m] = pick_actions(self._env, x[m, :61], c)
+      fn = (self._env.__dict__.get("_ys_fine") or {}).get(self.cfg.obs_group)  # 7-48 FINE: these rows on env._ys_fine_onnx
+      a = a.clone(); a[m] = pick_actions(self._env, x[m, :61], c, None if fn is None else fn[m])
     super().process_actions(a[:, aperm] * asign if self.cfg.mirror else a)
+    hb = self._env.__dict__.get("_ys_hyaw", {}).get(self.cfg.obs_group)  # 7-48 (ys_fullset HEADYAW): rad added to this duck's head_yaw target
+    if hb is not None:  # while it turns the rope (not on the standing policy)
+      if not hasattr(self, "_hy"):
+        self._hy = [i for i, n in enumerate(self._target_names) if n.endswith("head_yaw")][0]
+      self._processed_actions[:, self._hy] += hb if walk is None else torch.where(walk[:, 0].isnan(), hb, 0.0)
 
 
-def pick_actions(env, x: torch.Tensor, cmd: torch.Tensor) -> torch.Tensor:
+def pick_actions(env, x: torch.Tensor, cmd: torch.Tensor, fine: torch.Tensor | None = None) -> torch.Tensor:
   """(n, 61) turner obs, (n, 13) command block [twist 3, head 4, body 6] -> (n, 14) actions of the standing ONNX."""
   import numpy as np
   import onnxruntime as ort
@@ -282,7 +288,12 @@ def pick_actions(env, x: torch.Tensor, cmd: torch.Tensor) -> torch.Tensor:
     env._ys_pick_sess = ort.InferenceSession(env._ys_pick_onnx)
   z = x.clone(); z[:, 48:61] = cmd
   z = z.cpu().numpy().astype(np.float32)
-  return torch.from_numpy(np.concatenate([env._ys_pick_sess.run(None, {"obs": z[i: i + 1]})[0] for i in range(len(z))])).to(x.device)
+  ss = [env._ys_pick_sess] * len(z)
+  if fine is not None and bool(fine.any()):  # (n,) rows on the fine ONNX instead (7-48 FINE)
+    if "_ys_fine_sess" not in env.__dict__:
+      env._ys_fine_sess = ort.InferenceSession(env._ys_fine_onnx)
+    ss = [env._ys_fine_sess if f else env._ys_pick_sess for f in fine.tolist()]
+  return torch.from_numpy(np.concatenate([s_.run(None, {"obs": z[i: i + 1]})[0] for i, s_ in enumerate(ss)])).to(x.device)
 
 
 @dataclass(kw_only=True)

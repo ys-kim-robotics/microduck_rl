@@ -77,6 +77,7 @@ ENTRYOFF = [float(v) for v in os.environ["ENTRYOFF"].split(",")] if os.environ.g
 LOCK_J = os.environ.get("LOCK_J")  # with ROPELOCK: "1" the crossing under J once it is in (the spot's line before), "arr" only once J is in
 LEAR = os.environ.get("LEAR") == "1"  # L starts its clock on J's start sound with its own error by ear (ys_beat CAL_SD + JIT, one duck); J does not know
 SPOTNOM = os.environ.get("SPOTNOM") == "1"  # J's spot and rope axis = where the turners were meant to stand (their walk-out targets), not where they stand
+HEADYAW = [float(v) for v in os.environ["HEADYAW"].split(",")] if os.environ.get("HEADYAW") else None  # 7-48 (oracle, eval only): "gL,gF[,noise_deg]": from the start call each turner's head_yaw target gets -gain x its true yaw error (deg, + noise) vs facing the other along the stem ends
 SPOTLF = os.environ.get("SPOTLF") == "1"  # DEPLOY 4-12 (STAGES 7-40): J's spot and rope axis from L's and F's own position / heading estimates (LFODO, LFYAW),
 # as if they radio them to J; without LFODO their xy is the true one
 GYROKF = [math.radians(float(v)) for v in os.environ["GYROKF"].split(",")] if os.environ.get("GYROKF") else None  # 4-a(i) (2026-11-16, STAGES 7-39):
@@ -131,7 +132,7 @@ if os.environ.get("ONNX"):  # 7-13 check 2: J's actions from an exported ONNX (o
     return a_
 pol2 = ys_eval.make_policy(TASK, HO, venv) if HO else None
 dev, dt = env.device, env.step_dt; rob, tu, pa = (env.scene[k] for k in ("robot", "turner", "partner")); cmd = env.command_manager.get_term("head_pose")
-env._ys_pick_onnx = VEL; vs = ort.InferenceSession(VEL); NS = int(44.8 / dt); ALL = torch.arange(N, device=dev); E = None
+env._ys_pick_onnx = os.environ.get("LFVEL", VEL); env._ys_fine_onnx = os.environ.get("FINEVEL"); vs = ort.InferenceSession(VEL); NS = int(44.8 / dt); ALL = torch.arange(N, device=dev); E = None  # LFVEL (7-48): L·F walk-out on another standing / walking ONNX (J keeps VEL)
 CLIP = os.environ.get("CLIP", ""); WAITM = torch.zeros(N, dtype=torch.bool, device=dev)  # WAITM: J waiting (its call .. its set-off)
 if CLIP:  # deploy-time fix (no training): J's PD targets kept inside its joint range (the A jumpers push head_roll
   # and left_hip_yaw past their stops while waiting: target +3.2 / -1.4 rad vs +-0.44, the motor at the current cap). The policy's
@@ -260,7 +261,7 @@ if JYAW: _JYS = [torch.as_tensor(_G4.choice([-1.0, 1.0], N), dtype=torch.float32
 
 def lf_odo(k, WS):
   """LFODO: one tick of L's and F's odometry while they walk out (before the turning starts); the estimate is anchored at the holder."""
-  on = (WS["ph"] < 8).nonzero().flatten()
+  on = ((WS["ph"] < 8) | (WS["ph"] >= 10)).nonzero().flatten()  # 10, 13: the turns / steps after F stops (BEAT_W_FACE / BEAT_W_SETTLE)
   if len(on) == 0: return
   ln = []
   for i, w in enumerate(_LW):
@@ -376,6 +377,7 @@ def episode(on_step=None):
   M = {k: torch.full((N,), -1, dtype=torch.long, device=dev) for k in ("start", "go", "arr", "hit", "call", "dead", "jdown", "jdph")}
   M["cause"] = torch.zeros(N, dtype=torch.long, device=dev); M["spot"] = torch.full((N, 3), math.nan, device=dev); M["werr"] = torch.full((N, 2), math.nan, device=dev)
   if SPOTLF: M["spottru"] = torch.full((N, 3), math.nan, device=dev)
+  if HEADYAW: env._ys_hyaw = {"turner": torch.zeros(N, device=dev), "partner": torch.zeros(N, device=dev)}
   M["geo"] = torch.full((N, 3), math.nan, device=dev); M["bite"] = torch.zeros(N, dtype=torch.bool, device=dev); M["gerr"] = gerr
   M["tq"] = {k: [] for k in ("wait", "run", "jump", "L", "F")}; M["ws"] = WS; sw = torch.zeros(N, dtype=torch.bool, device=dev)
   if pl_ is not None: M["place"] = torch.as_tensor(pl_)  # each game's drawn row, into its record
@@ -462,6 +464,9 @@ def episode(on_step=None):
     if m.any():  # the turners at the call: stem ends apart minus rope14's 0.60 m (mm), L's and F's yaw vs facing each other along F->L (deg)
       ax_ = sr[:, 2]; yl = torch.rad2deg(T._wrap(T._yaw(tu) - ax_ - math.pi)); yf = torch.rad2deg(T._wrap(T._yaw(pa) - ax_))
       M["geo"] = torch.where(m[:, None], torch.stack([1000 * ((tu.data.site_pos_w[:, SI] - pa.data.site_pos_w[:, SJ]).norm(dim=-1) - 0.60), yl, yf], 1), M["geo"])
+      if HEADYAW:  # oracle: each turner's head turned back by gain x its true yaw error (+ noise deg), from the call on
+        for w_, y__, g_ in (("turner", yl, HEADYAW[0]), ("partner", yf, HEADYAW[1])):
+          env._ys_hyaw[w_] = torch.where(m, -g_ * torch.deg2rad(y__ + (HEADYAW[2] if len(HEADYAW) > 2 else 0.0) * torch.randn_like(y__)), env._ys_hyaw[w_])
     m = alive & (M["go"] < 0) & E["go"]; M["go"] = torch.where(m, k, M["go"])
     if m.any():  # J's place at the set-off vs its waiting place, in the spot frame (mm): along F->L, out to its left
       d_ = rob.data.root_link_pos_w[:, :2] - env.scene.env_origins[:, :2] - sr[:, :2]; c_, s_ = sr[:, 2].cos(), sr[:, 2].sin()

@@ -64,6 +64,24 @@ W_RAMP = float(os.environ.get("BEAT_W_RAMP", "1.0"))  # s: the turners' circle 0
 JW_D, JW_STILL, JW_SETTLE = float(os.environ.get("BEAT_JW_D", "0.45")), 1.0, float(os.environ.get("BEAT_JW_SETTLE", "1.0"))  # m, s still, s G1 before the call
 W_FACE, W_FACE_TOL = os.environ.get("BEAT_W_FACE") == "1", math.radians(float(os.environ.get("BEAT_W_FACE_TOL", "5")))  # 7-27 (DEPLOY 4-7): once F has
 # stopped, both turn back to face each other again (phase 10: F's camera walk leaves it turned, median 8 deg between the two); deg: done within this
+W_SETTLE = [float(v) for v in os.environ["BEAT_W_SETTLE"].split(",")] if os.environ.get("BEAT_W_SETTLE") else None  # 7-48:
+# "tol_deg,tol_mm,vx,coast_mm,looks[,gap0_mm]": once F has stopped, L and F settle facing each other at the right gap (phase 13). Both still
+# >= 0.4 s, each averages its camera frames since it stood still: L and F the other's ball bearing (+ W_MOFF), F the gap between the stem
+# ends (L's ball in 3-D from its camera minus its own stem end; camera and T-handle are both on the jaw). A bearing off by > tol_deg: that duck
+# turns in place on its gyro; else F's gap off by > tol_mm: F walks straight at vx until its reading is within coast; then still and look again,
+# `looks` at most (the last one only looks)
+W_LTRACK = float(os.environ["BEAT_W_LTRACK"]) if os.environ.get("BEAT_W_LTRACK") else None  # 7-48: tol_deg: L keeps facing F's ball (looks while still, turns in place) while F walks out (phase 6), so F's last 3-D gap stop absorbs L's turns
+W_STOP3D = os.environ.get("BEAT_W_STOP3D") == "1"  # 7-48: F's camera walk stops on its reading of the gap between the stem ends (gap_seen)
+# reaching -W_COAST, not on L's ball size (one frame: range sd 7 mm at 0.62 m, and the camera-to-ball distance moves with F's head pose: sd 10 mm vs the gap)
+W_LFACE = [float(v) for v in os.environ["BEAT_W_LFACE"].split(",")] if os.environ.get("BEAT_W_LFACE") else None  # 7-48: "tol_deg,looks": once
+# L is at its place and still 0.4 s (before F walks out), it faces F's ball: averaged frames of its camera (+ W_MOFF), a turn in place on its gyro,
+# again until within tol_deg or `looks` (phase 14); F's stop on the gap then takes up where the turn left L's stem end
+W_FINE = [float(v) for v in os.environ["BEAT_W_FINE"].split(",")] if os.environ.get("BEAT_W_FINE") else None  # 7-48: "tol_deg,tol_mm,k_yaw,k_gap,tmax_s[,offL_deg,offF_deg]": phase 15 after F stops,
+# both on the fine ONNX (env._ys_fine_onnx, small commands): L, F turn to face the other's ball, F steps to its 3-D gap reading (P control, no dead band)
+W_FINE_MAX = [float(v) for v in os.environ.get("BEAT_W_FINE_MAX", "0.1,0.4").split(",")]  # |vx| m/s, |wz| rad/s caps in phase 15
+W_SWHO = os.environ.get("BEAT_W_SETTLE_WHO", "both")  # who may turn in the settle phase: both / turner / partner
+W_MOFF = [math.radians(float(v)) for v in os.environ.get("BEAT_W_SETTLE_OFF", "0,0").split(",")]  # deg added to L's, F's turn: the camera's bearing
+# to the other's ball vs facing along the stem ends' line (sim: L +3.2, F -4.6 deg, sd 1.0, 65 looks) -- on the robot, read once with the two set by a jig
 W_CAM = os.environ.get("BEAT_WALKOUT_CAM") == "1"  # user 2026-11-06: stop on the other duck's ball size in the head camera
 CAM_F, CAM_HZ, CAM_LAG, CAM_SR, CAM_SU, W_COAST = 640 / math.tan(math.radians(31)), 30.0, 4, 0.2, 1.0, float(os.environ.get("BEAT_W_COAST", "0.04"))
 # px focal length (1280 px wide, 62 deg), frames/s, steps of latency, px radius / centre noise, m it coasts after stop (7-27 knob: as it is the two end 11 mm too far apart, sd 14: the frames' latency is not in it)  # diagnostic (not physical): at the start call the rope is laid as a fresh V
@@ -82,7 +100,12 @@ def new_ws(env, n):
        "t_start": torch.full((n,), torch.inf, device=dev), "hold_p": {w: torch.zeros(n, 2, device=dev) for w in wh},
        "jph": torch.zeros(n, dtype=torch.long, device=dev), "t_jin": torch.full((n,), torch.inf, device=dev), "jstill": torch.zeros(n, device=dev),
        "jtgt": torch.zeros(n, 2, device=dev), "jyaw": torch.zeros(n, device=dev), "jyw": torch.zeros(n, device=dev), "t_jgo": torch.full((n,), torch.inf, device=dev),
-       "jerr": torch.full((n, 2), math.nan, device=dev), "jfell": torch.zeros(n, dtype=torch.bool, device=dev)}
+       "jerr": torch.full((n, 2), math.nan, device=dev), "jfell": torch.zeros(n, dtype=torch.bool, device=dev),
+       "sx": torch.zeros(n, dtype=torch.long, device=dev), "sn": torch.zeros(n, dtype=torch.long, device=dev), "swk": torch.zeros(n, device=dev),
+       "sa": {w: torch.zeros(n, dtype=torch.bool, device=dev) for w in wh}, "syaw": {w: torch.zeros(n, device=dev) for w in wh},
+       "gbuf": torch.zeros(CAM_LAG + 1, n, device=dev), "gema": torch.zeros(n, device=dev), "acc": torch.zeros(n, 3, device=dev), "cnt": torch.zeros(n, device=dev),
+       "lst": torch.zeros(n, device=dev), "lx": torch.zeros(n, dtype=torch.long, device=dev), "ln": torch.zeros(n, dtype=torch.long, device=dev), "lacc": torch.zeros(n, device=dev), "lcnt": torch.zeros(n, device=dev), "lyaw": torch.zeros(n, device=dev),
+       "fine": torch.zeros(n, dtype=torch.bool, device=dev), "fok": torch.zeros(n, device=dev)}
   W["rel_cam"] = {w: qai(env.scene[w].data.root_link_quat_w, env.scene[w].data.site_pos_w[:, env.scene[w].find_sites("head_camera")[0][0]] - env.scene[w].data.root_link_pos_w).median(0).values for w in wh}
   return W
 
@@ -147,6 +170,20 @@ def ball_seen(env, who, other):
   return CAM_F * T.BALL_R / d.norm(dim=-1), -CAM_F * d[:, 1] / d[:, 0].clamp(min=1e-3)
 
 
+def gap_seen(env, WS):
+  """F's reading of the gap between the two stem ends (m, minus 0.60): L's ball in 3-D from F's head camera (its pixel position, and its
+  size: range noise) minus F's own stem end there (fixed: camera and T-handle both on the jaw), CAM_LAG steps late, a new one at CAM_HZ.
+  WS["gnew"] = (new frame (N,), its reading (N,)); WS["gema"]: the last frames (half each)."""
+  import mjlab_microduck.tasks.ys_trio_env_cfg as T
+  from mjlab.utils.lab_api.math import quat_apply_inverse as qai
+  eF, eL = env.scene["partner"], env.scene["turner"]; ci = eF.find_sites("head_camera")[0][0]; c0, q0 = eF.data.site_pos_w[:, ci], eF.data.site_quat_w[:, ci]
+  d_ = qai(q0, eL.data.site_pos_w[:, eL.find_sites("stem_end")[0][0]] - c0)
+  d_ = d_ * (1 + CAM_SR / (CAM_F * T.BALL_R / d_.norm(dim=-1, keepdim=True)) * torch.randn_like(d_[:, :1]))
+  k = int(env.common_step_counter); WS["gbuf"][k % (CAM_LAG + 1)] = (d_ - qai(q0, eF.data.site_pos_w[:, eF.find_sites("stem_end")[0][0]] - c0)).norm(dim=-1) - 0.60
+  te = env.episode_length_buf * env.step_dt; nf_ = torch.floor(te * CAM_HZ) != torch.floor((te - env.step_dt) * CAM_HZ)
+  g_ = WS["gbuf"][(k - CAM_LAG) % (CAM_LAG + 1)]; WS["gnew"] = (nf_, g_); WS["gema"] = torch.where(nf_, 0.5 * WS["gema"] + 0.5 * g_, WS["gema"])
+
+
 def cam_walk_cmd(env, WS, who, other, go):
   """Back out until the other's ball looks as small as at the place (minus the coast), keeping it centred; (N, 13), (N,) stop."""
   k = int(env.common_step_counter)
@@ -156,8 +193,9 @@ def cam_walk_cmd(env, WS, who, other, go):
   new_frame = torch.floor(t * CAM_HZ) != torch.floor((t - env.step_dt) * CAM_HZ)  # a camera frame arrives (30 Hz)
   WS["meas"][who] = torch.where(new_frame[:, None], buf[(k - CAM_LAG) % (CAM_LAG + 1)], WS["meas"][who])
   r, u = WS["meas"][who].unbind(1)
-  stop = r <= WS["r_stop"][who]
+  stop = (WS["gema"] >= -W_COAST) if (W_STOP3D and who == "partner") else (r <= WS["r_stop"][who])
   cmd = torch.zeros(len(r), 13, device=r.device)
+  u = u - CAM_F * math.tan(W_MOFF[who == "partner"])  # W_MOFF: where the ball sits when facing along the stem ends' line
   cmd[:, 0] = torch.where(stop, 0.0, -W_VX); cmd[:, 2] = (-2.0 * u / CAM_F).clamp(-0.6, 0.6)  # u > 0: ball right -> turn right
   cmd[~go] = 0.0
   return cmd, stop
@@ -226,19 +264,73 @@ def walkout_pre(env, WS):
   curL = _xy(env, "turner"); fL = torch.stack([WS["yaw0"]["turner"].cos(), WS["yaw0"]["turner"].sin()], 1)
   tgtL = curL + ((WS["spot"]["turner"] - curL) * fL).sum(-1, keepdim=True) * fL
   cL, nL = walk_cmd(env, "turner", tgtL, WS["yaw0"]["turner"], goL); C["turner"] = torch.where((ph == 5)[:, None], cL, C["turner"])
-  m = goL & nL; WS["arr"]["turner"] |= m; WS["t_arr"]["turner"][m] = te[m]; WS["t_mark"][m] = te[m]; ph[m] = 6
+  m = goL & nL; WS["arr"]["turner"] |= m; WS["t_arr"]["turner"][m] = te[m]; WS["t_mark"][m] = te[m]; ph[m] = 14 if W_LFACE else 6
+  if W_SETTLE or W_STOP3D or W_FINE: gap_seen(env, WS)
   goF = (ph == 6) & (te >= WS["t_mark"] + W_GAP_T)  # 6: F sets the distance on L's ball
   cF, nF = cam_walk_cmd(env, WS, "partner", "turner", goF) if W_CAM else walk_cmd(env, "partner", WS["spot"]["partner"], WS["yaw0"]["partner"], goF)
   C["partner"] = torch.where((ph == 6)[:, None], cF, C["partner"])
-  m = goF & nF; WS["arr"]["partner"] |= m; WS["t_arr"]["partner"][m] = te[m]; WS["t_mark"][m] = te[m]; ph[m] = 10 if W_FACE else 7
+  m = goF & nF; WS["arr"]["partner"] |= m; WS["t_arr"]["partner"][m] = te[m]; WS["t_mark"][m] = te[m]; ph[m] = 10 if W_FACE else 13 if W_SETTLE else 15 if W_FINE else 7
   goT = (ph == 10) & (te >= WS["t_mark"] + W_GAP_T)  # 10 (W_FACE): both face each other again, then stand still as before
   for w in wh:
     c, ok[w] = turn_cmd(env, w, WS["yaw0"][w], goT, W_FACE_TOL); C[w] = torch.where((ph == 10)[:, None], c, C[w])
   m = goT & ok["turner"] & ok["partner"]; WS["t_mark"][m] = te[m]; ph[m] = 7
   if W_CAM: cam_walk_cmd(env, WS, "turner", "partner", torch.zeros_like(goF))  # keep L's camera buffer fed (unused)
+  if W_LFACE or W_LTRACK:  # 14: L faces F's ball before F walks out; W_LTRACK: also during 6 (a turn under way finishes in 7)
+    on = (ph == 14) | ((ph == 6) | ((ph == 7) & (WS["lx"] == 1)) if W_LTRACK else ph < 0); eL_ = env.scene["turner"]; WS["lx"][~on] = 0; WS["ln"][~on] = 0; tY = math.radians(W_LFACE[0] if W_LFACE else W_LTRACK)
+    WS["lst"] = torch.where(on & (eL_.data.root_link_lin_vel_w[:, :2].norm(dim=-1) < W_STILL_V) & (eL_.data.root_link_ang_vel_w[:, 2].abs() < W_STILL_W), WS["lst"] + dt, 0.0)
+    nf_ = torch.floor(te * CAM_HZ) != torch.floor((te - dt) * CAM_HZ); z_ = WS["lst"] == 0; WS["lacc"][z_] = 0.0; WS["lcnt"][z_] = 0.0
+    add = on & nf_ & ~z_; WS["lacc"][add] += WS["meas"]["turner"][add, 1]; WS["lcnt"][add] += 1
+    lk = on & (ph != 7) & (WS["lx"] == 0) & (WS["lst"] >= 0.4) & (WS["lcnt"] >= 8); b_ = -torch.atan(WS["lacc"] / WS["lcnt"].clamp(min=1) / CAM_F) + W_MOFF[0]
+    WS["ln"] += lk.long(); tn = lk & (b_.abs() > tY) & ((WS["ln"] < int(W_LFACE[1] if W_LFACE else 0)) | (ph == 6)); WS["lyaw"] = torch.where(tn, _yawo(env, "turner") + b_, WS["lyaw"]); WS["lx"][tn] = 1
+    c, ok_ = turn_cmd(env, "turner", WS["lyaw"], on & (WS["lx"] == 1), tY / 2); C["turner"] = torch.where(on[:, None], c, C["turner"]); WS["lx"][on & (WS["lx"] == 1) & ok_] = 0
+    dn = lk & ~tn & (ph == 14); WS["t_mark"][dn] = te[dn]; ph[dn] = 6
+  if W_SETTLE:  # 13: L and F settle facing each other at the right gap (looks, turns in place, F's slow straight steps)
+    tY, tG, vS, cS, nS = math.radians(W_SETTLE[0]), W_SETTLE[1] / 1000, W_SETTLE[2], W_SETTLE[3] / 1000, int(W_SETTLE[4])
+    g0 = W_SETTLE[5] / 1000 if len(W_SETTLE) > 5 else 0.0
+    on = ph == 13; WS["sx"][~on] = 0; WS["sn"][~on] = 0
+    sL_, sF_ = (env.scene[w].data.site_pos_w[:, env.scene[w].find_sites("stem_end")[0][0]] for w in wh); nf_, g_new = WS["gnew"]
+    st_ = WS["still"] > 0; WS["acc"][~st_] = 0.0; WS["cnt"][~st_] = 0.0; add = nf_ & st_  # while both stand still: all frames
+    WS["acc"][add] += torch.stack([WS["meas"]["turner"][:, 1], WS["meas"]["partner"][:, 1], g_new], 1)[add]; WS["cnt"][add] += 1
+    lk = on & (WS["sx"] == 0) & (WS["still"] >= 0.4) & (WS["cnt"] >= 8); av = WS["acc"] / WS["cnt"].clamp(min=1)[:, None]
+    for i, w in enumerate(wh):
+      b_ = -torch.atan(av[:, i] / CAM_F) + W_MOFF[i]
+      WS["sa"][w] = torch.where(lk, (b_.abs() > tY) & (W_SWHO in ("both", w)), WS["sa"][w]); WS["syaw"][w] = torch.where(lk, _yawo(env, w) + b_, WS["syaw"][w])
+    eg = av[:, 2] - g0; WS["swk"] = torch.where(lk, eg.sign() * ((eg.abs() > tG) & ~WS["sa"]["partner"]).float(), WS["swk"]); WS["sn"] += lk.long()
+    if os.environ.get("BEAT_W_SETTLE_DBG") and lk.any():  # diagnostic per look: env, look, L's and F's turn minus the turn to face along the stem ends' line (deg), F's gap reading, the true gap (mm)
+      ax = torch.atan2(*(sL_ - sF_)[:, :2].unbind(-1)[::-1])
+      nd = [torch.rad2deg(torch.atan2(torch.sin(WS["syaw"][w] - yt), torch.cos(WS["syaw"][w] - yt))) for w, yt in zip(wh, (ax + math.pi, ax))]
+      gt = 1000 * ((sL_ - sF_).norm(dim=-1) - 0.60)
+      print("SDBG " + " ".join(f"{i}:{int(WS['sn'][i])}:{nd[0][i]:.1f}:{nd[1][i]:.1f}:{1000 * av[i, 2]:.1f}:{gt[i]:.1f}" for i in lk.nonzero()[:, 0].tolist()), flush=True)
+    dn = lk & ((~WS["sa"]["turner"] & ~WS["sa"]["partner"] & (WS["swk"] == 0)) | (WS["sn"] >= nS)); WS["sx"][lk & ~dn] = 1
+    act = on & (WS["sx"] == 1)
+    for w in wh:
+      c, ok_ = turn_cmd(env, w, WS["syaw"][w], act & WS["sa"][w], tY / 2); WS["sa"][w] &= ~(act & ok_); C[w] = torch.where(on[:, None], c, C[w])
+    stp = act & (WS["swk"] != 0) & (WS["swk"] * (WS["gema"] - g0) <= cS); WS["swk"][stp] = 0.0
+    cw = torch.zeros_like(C["partner"]); cw[:, 0] = vS * WS["swk"]; C["partner"] = torch.where((act & (WS["swk"] != 0))[:, None], cw, C["partner"])
+    WS["sx"][act & ~WS["sa"]["turner"] & ~WS["sa"]["partner"] & (WS["swk"] == 0)] = 0  # all done: stand still, look again
+    WS["t_mark"][dn] = te[dn]; ph[dn] = 7
+  if W_FINE:  # 15: small continuous commands from the camera on the fine ONNX; done once all inside tolerance 0.5 s (or tmax) -> 7
+    tY, tG, kY, kG, tM = math.radians(W_FINE[0]), W_FINE[1] / 1000, W_FINE[2], W_FINE[3], W_FINE[4]
+    oL, oF = (math.radians(W_FINE[5]), math.radians(W_FINE[6])) if len(W_FINE) > 6 else W_MOFF
+    on = ph == 15; WS["fine"] |= on; eg = WS["gema"]
+    bL = -torch.atan(WS["meas"]["turner"][:, 1] / CAM_F) + oL; bF = -torch.atan(WS["meas"]["partner"][:, 1] / CAM_F) + oF  # the turn that faces the other
+    for w, b_ in (("turner", bL), ("partner", bF)):
+      c = torch.zeros_like(C[w]); c[:, 2] = torch.where(b_.abs() > tY / 2, (kY * b_).clamp(-W_FINE_MAX[1], W_FINE_MAX[1]), 0.0)
+      if w == "partner": c[:, 0] = torch.where(eg.abs() > tG / 2, (kG * eg).clamp(-W_FINE_MAX[0], W_FINE_MAX[0]), 0.0)  # too far: forward
+      C[w] = torch.where(on[:, None], c, C[w])
+    if os.environ.get("BEAT_W_FINE_DBG") and int(env.common_step_counter) % 10 == 0:  # trace, envs 0-3: s in 15, L's, F's turn left (deg), gap (mm), commands
+      print("FTR " + " ".join(f"{i}:{float(te[i] - WS['t_mark'][i]):.1f}:{math.degrees(bL[i]):.1f}:{math.degrees(bF[i]):.1f}:{1000 * eg[i]:.1f}:{float(C['turner'][i, 2]):.2f}:{float(C['partner'][i, 0]):.3f}:{float(C['partner'][i, 2]):.2f}"
+                              for i in on.nonzero()[:, 0].tolist() if i < 4), flush=True)
+    WS["fok"] = torch.where(on & (bL.abs() <= tY) & (bF.abs() <= tY) & (eg.abs() <= tG), WS["fok"] + dt, 0.0)
+    dn = on & ((WS["fok"] >= 0.5) | (te >= WS["t_mark"] + tM))
+    if os.environ.get("BEAT_W_FINE_DBG") and dn.any():  # env:inside (1) / timeout (0):s in 15:L's, F's turn left (deg):gap reading (mm)
+      print("FDBG " + " ".join(f"{i}:{int(WS['fok'][i] >= 0.5)}:{float(te[i] - WS['t_mark'][i]):.1f}:{math.degrees(bL[i]):.1f}:{math.degrees(bF[i]):.1f}:{1000 * eg[i]:.1f}"
+                               for i in dn.nonzero()[:, 0].tolist()), flush=True)
+    WS["t_mark"][dn] = te[dn]; ph[dn] = 7
+    env._ys_fine = {"turner": WS["fine"], "partner": WS["fine"]}  # from 15 on (stand still on it too, until the call)
   v = torch.stack([env.scene[w].data.root_link_lin_vel_w[:, :2].norm(dim=-1) for w in wh], 1).amax(1)
   wz = torch.stack([env.scene[w].data.root_link_ang_vel_w[:, 2].abs() for w in wh], 1).amax(1)
-  WS["still"] = torch.where((ph == 7) & (v < W_STILL_V) & (wz < W_STILL_W), WS["still"] + dt, 0.0)
+  WS["still"] = torch.where(((ph == 7) | (ph == 13)) & (v < W_STILL_V) & (wz < W_STILL_W), WS["still"] + dt, 0.0)
   m = (ph == 7) & (WS["still"] >= W_STILL) & (te >= WS["t_mark"] + W_MIN_WAIT)
   if JWALK:  # 9: L and F hold still while J walks in (its target: the spot as L and F actually stand)
     jp, rob = WS["jph"], env.scene["robot"]; p0 = rob.data.root_link_pos_w[:, :2]; so = env.__dict__.get("_ys_spot_rel")
