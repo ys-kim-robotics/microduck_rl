@@ -710,3 +710,22 @@ register_mjlab_task(
     rl_cfg=YsTrioLfRlCfg,
     runner_cls=YsTrioLfRunner,
 )
+
+# ys personal: 7-48 small-move ("nudge") skill for the walk-out's last placement (STAGES-ys.md)
+from .ys_nudge_env_cfg import YsNudgeRlCfg, make_ys_nudge_env_cfg
+
+register_mjlab_task(
+    task_id="Mjlab-YsNudge-Flat-MicroDuck",
+    env_cfg=make_ys_nudge_env_cfg(),
+    play_env_cfg=make_ys_nudge_env_cfg(play=True),
+    rl_cfg=YsNudgeRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+register_mjlab_task(
+    task_id="Mjlab-YsNudgeLatch-Flat-MicroDuck",
+    env_cfg=make_ys_nudge_env_cfg(latch=True),
+    play_env_cfg=make_ys_nudge_env_cfg(play=True, latch=True),
+    rl_cfg=YsNudgeRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)

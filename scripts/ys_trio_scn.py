@@ -105,7 +105,8 @@ def new_ws(env, n):
        "sa": {w: torch.zeros(n, dtype=torch.bool, device=dev) for w in wh}, "syaw": {w: torch.zeros(n, device=dev) for w in wh},
        "gbuf": torch.zeros(CAM_LAG + 1, n, device=dev), "gema": torch.zeros(n, device=dev), "acc": torch.zeros(n, 3, device=dev), "cnt": torch.zeros(n, device=dev),
        "lst": torch.zeros(n, device=dev), "lx": torch.zeros(n, dtype=torch.long, device=dev), "ln": torch.zeros(n, dtype=torch.long, device=dev), "lacc": torch.zeros(n, device=dev), "lcnt": torch.zeros(n, device=dev), "lyaw": torch.zeros(n, device=dev),
-       "fine": torch.zeros(n, dtype=torch.bool, device=dev), "fok": torch.zeros(n, device=dev)}
+       "fine": torch.zeros(n, dtype=torch.bool, device=dev), "fx": torch.zeros(n, dtype=torch.long, device=dev), "fn": torch.zeros(n, dtype=torch.long, device=dev),
+       "fst": torch.zeros(n, device=dev), "facc": torch.zeros(n, 3, device=dev), "fcnt": torch.zeros(n, device=dev), "fgoal": torch.zeros(n, 4, device=dev), "ft": torch.zeros(n, device=dev)}
   W["rel_cam"] = {w: qai(env.scene[w].data.root_link_quat_w, env.scene[w].data.site_pos_w[:, env.scene[w].find_sites("head_camera")[0][0]] - env.scene[w].data.root_link_pos_w).median(0).values for w in wh}
   return W
 
@@ -309,23 +310,33 @@ def walkout_pre(env, WS):
     cw = torch.zeros_like(C["partner"]); cw[:, 0] = vS * WS["swk"]; C["partner"] = torch.where((act & (WS["swk"] != 0))[:, None], cw, C["partner"])
     WS["sx"][act & ~WS["sa"]["turner"] & ~WS["sa"]["partner"] & (WS["swk"] == 0)] = 0  # all done: stand still, look again
     WS["t_mark"][dn] = te[dn]; ph[dn] = 7
-  if W_FINE:  # 15: small continuous commands from the camera on the fine ONNX; done once all inside tolerance 0.5 s (or tmax) -> 7
+  if W_FINE:  # 15: look (both still, camera frames averaged) -> move on the fine ONNX to the goal that look set (P control on the
+    # duck's own heading / position, as it was trained) -> look again, up to `looks` times; done when a look is inside tolerance (or tmax) -> 7
     tY, tG, kY, kG, tM = math.radians(W_FINE[0]), W_FINE[1] / 1000, W_FINE[2], W_FINE[3], W_FINE[4]
     oL, oF = (math.radians(W_FINE[5]), math.radians(W_FINE[6])) if len(W_FINE) > 6 else W_MOFF
-    on = ph == 15; WS["fine"] |= on; eg = WS["gema"]
-    bL = -torch.atan(WS["meas"]["turner"][:, 1] / CAM_F) + oL; bF = -torch.atan(WS["meas"]["partner"][:, 1] / CAM_F) + oF  # the turn that faces the other
-    for w, b_ in (("turner", bL), ("partner", bF)):
-      c = torch.zeros_like(C[w]); c[:, 2] = torch.where(b_.abs() > tY / 2, (kY * b_).clamp(-W_FINE_MAX[1], W_FINE_MAX[1]), 0.0)
-      if w == "partner": c[:, 0] = torch.where(eg.abs() > tG / 2, (kG * eg).clamp(-W_FINE_MAX[0], W_FINE_MAX[0]), 0.0)  # too far: forward
-      C[w] = torch.where(on[:, None], c, C[w])
-    if os.environ.get("BEAT_W_FINE_DBG") and int(env.common_step_counter) % 10 == 0:  # trace, envs 0-3: s in 15, L's, F's turn left (deg), gap (mm), commands
-      print("FTR " + " ".join(f"{i}:{float(te[i] - WS['t_mark'][i]):.1f}:{math.degrees(bL[i]):.1f}:{math.degrees(bF[i]):.1f}:{1000 * eg[i]:.1f}:{float(C['turner'][i, 2]):.2f}:{float(C['partner'][i, 0]):.3f}:{float(C['partner'][i, 2]):.2f}"
-                              for i in on.nonzero()[:, 0].tolist() if i < 4), flush=True)
-    WS["fok"] = torch.where(on & (bL.abs() <= tY) & (bF.abs() <= tY) & (eg.abs() <= tG), WS["fok"] + dt, 0.0)
-    dn = on & ((WS["fok"] >= 0.5) | (te >= WS["t_mark"] + tM))
-    if os.environ.get("BEAT_W_FINE_DBG") and dn.any():  # env:inside (1) / timeout (0):s in 15:L's, F's turn left (deg):gap reading (mm)
-      print("FDBG " + " ".join(f"{i}:{int(WS['fok'][i] >= 0.5)}:{float(te[i] - WS['t_mark'][i]):.1f}:{math.degrees(bL[i]):.1f}:{math.degrees(bF[i]):.1f}:{1000 * eg[i]:.1f}"
-                               for i in dn.nonzero()[:, 0].tolist()), flush=True)
+    nLk = int(W_FINE[7]) if len(W_FINE) > 7 else 3
+    on = ph == 15; WS["fine"] = on if os.environ.get("BEAT_W_FINE_BACK") == "1" else WS["fine"] | on  # BACK: back on velstand once done (stand / rope start as before)
+    WS["fx"][~on] = 0; WS["fn"][~on] = 0
+    vv = torch.stack([env.scene[w].data.root_link_lin_vel_w[:, :2].norm(dim=-1) for w in wh], 1).amax(1)
+    ww = torch.stack([env.scene[w].data.root_link_ang_vel_w[:, 2].abs() for w in wh], 1).amax(1)
+    WS["fst"] = torch.where(on & (WS["fx"] == 0) & (vv < W_STILL_V) & (ww < W_STILL_W), WS["fst"] + dt, 0.0)
+    nf_, g_new = WS["gnew"]; z_ = WS["fst"] == 0; WS["facc"][z_] = 0.0; WS["fcnt"][z_] = 0.0; add = on & nf_ & ~z_
+    WS["facc"][add] += torch.stack([WS["meas"]["turner"][:, 1], WS["meas"]["partner"][:, 1], g_new], 1)[add]; WS["fcnt"][add] += 1
+    lk = on & (WS["fx"] == 0) & (WS["fst"] >= 0.4) & (WS["fcnt"] >= 8); av = WS["facc"] / WS["fcnt"].clamp(min=1)[:, None]
+    bL = -torch.atan(av[:, 0] / CAM_F) + oL; bF = -torch.atan(av[:, 1] / CAM_F) + oF; eg = av[:, 2]  # turns that face the other, gap (m)
+    WS["fn"] += lk.long(); good = (bL.abs() <= tY) & (bF.abs() <= tY) & (eg.abs() <= tG); go = lk & ~good & (WS["fn"] <= nLk)
+    yL, yF, pF = _yawo(env, "turner"), _yawo(env, "partner"), _xy(env, "partner")
+    WS["fgoal"] = torch.where(go[:, None], torch.stack([yL + bL, yF + bF, pF[:, 0] + eg * yF.cos(), pF[:, 1] + eg * yF.sin()], 1), WS["fgoal"])
+    WS["fx"][go] = 1; WS["ft"][go] = te[go]
+    mv = on & (WS["fx"] == 1); eL = torch.atan2(torch.sin(WS["fgoal"][:, 0] - yL), torch.cos(WS["fgoal"][:, 0] - yL)); eF = torch.atan2(torch.sin(WS["fgoal"][:, 1] - yF), torch.cos(WS["fgoal"][:, 1] - yF))
+    dp = WS["fgoal"][:, 2:] - pF; ex = dp[:, 0] * yF.cos() + dp[:, 1] * yF.sin(); ey = -dp[:, 0] * yF.sin() + dp[:, 1] * yF.cos()
+    for w, c3 in (("turner", (0 * ex, 0 * ey, kY * eL)), ("partner", (kG * ex, kG * ey, kY * eF))):
+      c = torch.zeros_like(C[w]); c[:, 0] = c3[0].clamp(-W_FINE_MAX[0], W_FINE_MAX[0]); c[:, 1] = c3[1].clamp(-W_FINE_MAX[0], W_FINE_MAX[0])
+      c[:, 2] = c3[2].clamp(-W_FINE_MAX[1], W_FINE_MAX[1]); c[~mv] = 0.0; C[w] = torch.where(on[:, None], c, C[w])
+    WS["fx"][mv & (te >= WS["ft"] + 2.5)] = 0  # each move gets 2.5 s, then stand and look again
+    dn = (lk & ~go) | (on & (te >= WS["t_mark"] + tM))
+    if os.environ.get("BEAT_W_FINE_DBG") and lk.any():  # per look: env:look:L's, F's turn left (deg):gap reading (mm)
+      print("FDBG " + " ".join(f"{i}:{int(WS['fn'][i])}:{math.degrees(bL[i]):.1f}:{math.degrees(bF[i]):.1f}:{1000 * eg[i]:.1f}" for i in lk.nonzero()[:, 0].tolist()), flush=True)
     WS["t_mark"][dn] = te[dn]; ph[dn] = 7
     env._ys_fine = {"turner": WS["fine"], "partner": WS["fine"]}  # from 15 on (stand still on it too, until the call)
   v = torch.stack([env.scene[w].data.root_link_lin_vel_w[:, :2].norm(dim=-1) for w in wh], 1).amax(1)

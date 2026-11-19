@@ -464,6 +464,12 @@ def episode(on_step=None):
     if m.any():  # the turners at the call: stem ends apart minus rope14's 0.60 m (mm), L's and F's yaw vs facing each other along F->L (deg)
       ax_ = sr[:, 2]; yl = torch.rad2deg(T._wrap(T._yaw(tu) - ax_ - math.pi)); yf = torch.rad2deg(T._wrap(T._yaw(pa) - ax_))
       M["geo"] = torch.where(m[:, None], torch.stack([1000 * ((tu.data.site_pos_w[:, SI] - pa.data.site_pos_w[:, SJ]).norm(dim=-1) - 0.60), yl, yf], 1), M["geo"])
+      if os.environ.get("STANCEDBG"):  # 7-48 diagnostic: L's / F's joints minus default (rad, actuated, name order) and body speeds at the call
+        for w_, e_ in (("L", tu), ("F", pa)):
+          ji = [i for i, n_ in enumerate(e_.joint_names) if not n_.startswith("passive")]; d_ = (e_.data.joint_pos - e_.data.default_joint_pos)[:, ji]
+          for i in m.nonzero()[:, 0].tolist():
+            print("STANCE", w_, i, json.dumps([round(float(v), 4) for v in d_[i]]), round(float(e_.data.root_link_lin_vel_w[i, :2].norm()), 4),
+                  round(float(e_.data.root_link_ang_vel_w[i].norm()), 4), round(float(e_.data.root_link_pos_w[i, 2]), 4), flush=True)
       if HEADYAW:  # oracle: each turner's head turned back by gain x its true yaw error (+ noise deg), from the call on
         for w_, y__, g_ in (("turner", yl, HEADYAW[0]), ("partner", yf, HEADYAW[1])):
           env._ys_hyaw[w_] = torch.where(m, -g_ * torch.deg2rad(y__ + (HEADYAW[2] if len(HEADYAW) > 2 else 0.0) * torch.randn_like(y__)), env._ys_hyaw[w_])
