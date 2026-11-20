@@ -79,6 +79,12 @@ W_LFACE = [float(v) for v in os.environ["BEAT_W_LFACE"].split(",")] if os.enviro
 W_FINE = [float(v) for v in os.environ["BEAT_W_FINE"].split(",")] if os.environ.get("BEAT_W_FINE") else None  # 7-48: "tol_deg,tol_mm,k_yaw,k_gap,tmax_s[,offL_deg,offF_deg]": phase 15 after F stops,
 # both on the fine ONNX (env._ys_fine_onnx, small commands): L, F turn to face the other's ball, F steps to its 3-D gap reading (P control, no dead band)
 W_FINE_MAX = [float(v) for v in os.environ.get("BEAT_W_FINE_MAX", "0.1,0.4").split(",")]  # |vx| m/s, |wz| rad/s caps in phase 15
+W_PROBE = os.environ["BEAT_W_PROBE"].split(",") if os.environ.get("BEAT_W_PROBE") else None  # 7-50: "<fit npz>,<table txt>[,sense_s[,hold_s]]": the
+# first start call is a test swing (phase 20, rope14, the circle as usual) of sense_s (3) s: L's and F's 48 proprioceptive inputs, mean + first
+# harmonic on the turners' clock -> the rope's mass (ridge fit, s46 massprobe.py) -> F's gap stop (coast), the circle size, the clock offset
+# interpolated from the table (rows "mass_g coast_m circle_m clock_deg"); the circle ramps down 0.5 s, hold_s (0.1) still on rope14, 1.4 s standing (velstand), F walks out again (phase 6:
+# backwards only, so a narrower gap than as walked stays as walked), and the real start call follows as before
+PROBE_MOVE = os.environ.get("BEAT_W_PROBE_MOVE", "need")  # "all": every env stops and F walks out again (the first 7-50 run)
 W_SWHO = os.environ.get("BEAT_W_SETTLE_WHO", "both")  # who may turn in the settle phase: both / turner / partner
 W_MOFF = [math.radians(float(v)) for v in os.environ.get("BEAT_W_SETTLE_OFF", "0,0").split(",")]  # deg added to L's, F's turn: the camera's bearing
 # to the other's ball vs facing along the stem ends' line (sim: L +3.2, F -4.6 deg, sd 1.0, 65 looks) -- on the robot, read once with the two set by a jig
@@ -107,6 +113,8 @@ def new_ws(env, n):
        "lst": torch.zeros(n, device=dev), "lx": torch.zeros(n, dtype=torch.long, device=dev), "ln": torch.zeros(n, dtype=torch.long, device=dev), "lacc": torch.zeros(n, device=dev), "lcnt": torch.zeros(n, device=dev), "lyaw": torch.zeros(n, device=dev),
        "fine": torch.zeros(n, dtype=torch.bool, device=dev), "fx": torch.zeros(n, dtype=torch.long, device=dev), "fn": torch.zeros(n, dtype=torch.long, device=dev),
        "fst": torch.zeros(n, device=dev), "facc": torch.zeros(n, 3, device=dev), "fcnt": torch.zeros(n, device=dev), "fgoal": torch.zeros(n, 4, device=dev), "ft": torch.zeros(n, device=dev)}
+  W.update(pdone=torch.zeros(n, dtype=torch.bool, device=dev), tp=torch.full((n,), torch.inf, device=dev), pacc=torch.zeros(n, 288, device=dev),
+           pn=torch.zeros(n, device=dev), mhat=torch.full((n,), math.nan, device=dev), coast=torch.full((n,), W_COAST, device=dev), rs=torch.ones(n, device=dev), pamp=torch.zeros(n, device=dev), pg0=torch.zeros(n, device=dev), test=torch.full((n,), torch.inf, device=dev), prope=torch.zeros(n, dtype=torch.bool, device=dev))
   W["rel_cam"] = {w: qai(env.scene[w].data.root_link_quat_w, env.scene[w].data.site_pos_w[:, env.scene[w].find_sites("head_camera")[0][0]] - env.scene[w].data.root_link_pos_w).median(0).values for w in wh}
   return W
 
@@ -194,7 +202,7 @@ def cam_walk_cmd(env, WS, who, other, go):
   new_frame = torch.floor(t * CAM_HZ) != torch.floor((t - env.step_dt) * CAM_HZ)  # a camera frame arrives (30 Hz)
   WS["meas"][who] = torch.where(new_frame[:, None], buf[(k - CAM_LAG) % (CAM_LAG + 1)], WS["meas"][who])
   r, u = WS["meas"][who].unbind(1)
-  stop = (WS["gema"] >= -W_COAST) if (W_STOP3D and who == "partner") else (r <= WS["r_stop"][who])
+  stop = (WS["gema"] >= -WS["coast"]) if (W_STOP3D and who == "partner") else (r <= WS["r_stop"][who])
   cmd = torch.zeros(len(r), 13, device=r.device)
   u = u - CAM_F * math.tan(W_MOFF[who == "partner"])  # W_MOFF: where the ball sits when facing along the stem ends' line
   cmd[:, 0] = torch.where(stop, 0.0, -W_VX); cmd[:, 2] = (-2.0 * u / CAM_F).clamp(-0.6, 0.6)  # u > 0: ball right -> turn right
@@ -378,15 +386,59 @@ def walkout_pre(env, WS):
     if JW_PH0:  # the call when the clock reads what it read at the reset (the rope spins up from there in training)
       cph = env.command_manager.get_term("head_pose").phase
       m = m & (torch.remainder(cph - WS["ph0"], 2 * math.pi) < 2 * math.pi * 1.25 * dt)
+  if W_PROBE: m = probe(env, WS, m, te, ph)
   WS["t_start"][m] = te[m]; ph[m] = 8
   if os.environ.get("BEAT_TSNAP") == "1" and m.any():  # diagnostic: L and F's joints as at a training reset at the call
     for w in wh:
       e_ = env.scene[w]; ii = m.nonzero()[:, 0]
       e_.write_joint_state_to_sim(e_.data.default_joint_pos[ii].clone(), torch.zeros_like(e_.data.default_joint_pos[ii]), env_ids=ii)
-  for w in wh: C[w][ph == 8] = torch.nan
+  for w in wh: C[w][(ph == 8) | WS["prope"]] = torch.nan
   env._ys_walk = C; env._ys_amp = ((te - WS["t_start"]) / W_RAMP).clamp(0, 1).nan_to_num(0.0)
+  if W_PROBE: env._ys_amp = torch.where(ph == 20, WS["pamp"], env._ys_amp * WS["rse"])
   env._ys_tenter = torch.full_like(te, torch.inf) if JWALK else WS["t_start"] + J_AFTER
   return WS["t_start"]
+
+
+def probe(env, WS, m, te, ph):
+  """7-50 (W_PROBE): the test swing (phase 20) instead of the first start call; -> m, the envs whose real start call is now."""
+  import mjlab_microduck.tasks.ys_trio_env_cfg as T
+  if "pfit" not in WS:
+    z = np.load(W_PROBE[0]); tb = np.loadtxt(W_PROBE[1], ndmin=2)
+    WS["pfit"] = [torch.as_tensor(z[k], dtype=torch.float32, device=te.device) for k in ("w", "mu", "sd")] + [tb[np.argsort(tb[:, 0])]]
+  w_, mu, sd, tb = WS["pfit"]; ts = float(W_PROBE[2]) if len(W_PROBE) > 2 else 3.0; th = float(W_PROBE[3]) if len(W_PROBE) > 3 else 0.1; dt = env.step_dt
+  pm = m & ~WS["pdone"]; WS["tp"][pm] = te[pm]; ph[pm] = 20; WS["pdone"] |= pm; WS["pacc"][pm] = 0.0; WS["pn"][pm] = 0.0; WS["pg0"][pm] = WS["gema"][pm]
+  on = ph == 20; s = te - WS["tp"]
+  if not hasattr(env, "_ys_delta") or not torch.is_tensor(env._ys_delta) or env._ys_delta.dim() == 0:
+    env._ys_delta = torch.full((len(te),), float(getattr(env, "_ys_delta", T.DELTA0)), device=te.device)
+  add = on & (s < ts - dt / 2)
+  if add.any():
+    x = torch.cat([env.obs_buf["turner"][:, :48], env.obs_buf["partner"][:, :48]], 1)
+    c = T._wrap(env.command_manager.get_term("head_pose").phase - env._ys_delta)
+    f = torch.cat([x, 2 * x * c.cos()[:, None], 2 * x * c.sin()[:, None]], 1); WS["pacc"][add] += f[add]; WS["pn"][add] += 1
+  est = on & (s >= ts - dt / 2) & WS["mhat"].isnan()
+  if est.any():
+    z_ = (WS["pacc"] / WS["pn"].clamp(min=1)[:, None] - mu) / sd; mh = z_ @ w_[:-1] + w_[-1]; WS["mhat"] = torch.where(est, mh, WS["mhat"])
+    q = mh.cpu().numpy(); co, r_, ck = (torch.as_tensor(np.interp(q, tb[:, 0], tb[:, i]), dtype=torch.float32, device=te.device) for i in (1, 2, 3))
+    WS["coast"] = torch.where(est, co, WS["coast"]); WS["rs"] = torch.where(est, r_ / 0.12, WS["rs"]); WS["test"][est] = te[est]
+    mv = est & (WS["pg0"] < -co - 0.02)  # F must widen the gap by > 20 mm (its reading before the test swing): stop, F walks out again
+    env._ys_delta = torch.where(mv, T.DELTA0 + torch.deg2rad(ck), env._ys_delta)
+    if PROBE_MOVE != "all":  # the rest keep turning: the test swing becomes the game (no rope14 -> velstand switch: its steps open the gap
+      # 30-60 mm, 7-50), only the circle size changes (over 1 s); the clock offset is not applied (abrupt clock changes swing the rope, 7-47)
+      st_ = est & ~mv; WS["t_start"][st_] = te[st_] - W_RAMP; ph[st_] = 8; on = on & ~st_
+  WS["rse"] = 1 + (WS["rs"] - 1) * ((te - WS["test"]) / 1.0).clamp(0, 1).nan_to_num(0.0)
+  WS["pamp"] = (s / W_RAMP).clamp(0, 1) * (1 - (s - ts) / 0.5).clamp(0, 1) * on
+  WS["prope"] = on & (s < ts + 0.5 + th)  # rope14 until the circle is down + th s, then standing on velstand 1.4 s (F's gap reading settles in its walking stance)
+  back = on & (s >= ts + 1.9 + th); WS["t_mark"][back] = te[back]; ph[back] = 6
+  if os.environ.get("BEAT_W_PROBE_DBG") == "2" and (tk := on & (torch.remainder(s + dt / 2, 0.5) < dt)).any():  # every 0.5 s in the test swing: env:s:true gap:L, F root moved from the go (mm)
+    if "pdbg0" not in WS: WS["pdbg0"] = {w: torch.zeros(len(te), 2, device=te.device) for w in ("turner", "partner")}
+    sL_, sF_ = (env.scene[w].data.site_pos_w[:, env.scene[w].find_sites("stem_end")[0][0]] for w in ("turner", "partner")); gt = 1000 * ((sL_ - sF_).norm(dim=-1) - 0.60)
+    for w in ("turner", "partner"): WS["pdbg0"][w][pm] = env.scene[w].data.root_link_pos_w[pm, :2]
+    mv = {w: 1000 * (env.scene[w].data.root_link_pos_w[:, :2] - WS["pdbg0"][w]).norm(dim=-1) for w in ("turner", "partner")}
+    print("PDBG2 " + " ".join(f"{i}:{float(s[i]):.1f}:{gt[i]:.0f}:{mv['turner'][i]:.0f}:{mv['partner'][i]:.0f}" for i in tk.nonzero()[:, 0].tolist()), flush=True)
+  if os.environ.get("BEAT_W_PROBE_DBG") and (pm | back).any():  # env:event:true gap (mm):F's reading (mm)
+    sL_, sF_ = (env.scene[w].data.site_pos_w[:, env.scene[w].find_sites("stem_end")[0][0]] for w in ("turner", "partner")); gt = 1000 * ((sL_ - sF_).norm(dim=-1) - 0.60)
+    print("PDBG " + " ".join(f"{i}:{'go' if pm[i] else 'back'}:{gt[i]:.1f}:{1000 * WS['gema'][i]:.1f}" for i in (pm | back).nonzero()[:, 0].tolist()), flush=True)
+  return m & ~pm
 
 
 def walkout_post(env, WS, EQI, REL, re, got, gerr):

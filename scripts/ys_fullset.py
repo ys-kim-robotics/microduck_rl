@@ -516,6 +516,7 @@ def records(M):
              geo=None if ks < 0 else [round(float(v), 1) for v in g["geo"][n]], place=[round(float(v), 4) for v in g["place"][n]] if "place" in g else None, bite_mm=[None if math.isnan(v) else round(float(v), 1) for v in g["gerr"][n]],
              jdown=None if g["jdown"][n] < 0 else dict(t=round(int(g["jdown"][n]) * dt, 2), walk_ph=int(g["jdph"][n]), vs_call=None if ks < 0 else round((int(g["jdown"][n]) - ks) * dt, 2),
                                                         vs_go=None if kg < 0 else round((int(g["jdown"][n]) - kg) * dt, 2)))
+    if SC.W_PROBE: r["mhat"] = round(float(M["ws"]["mhat"][n]), 2)  # 7-50: the mass the test swing read (g)
     if kd >= 0 and (kc < 0 or kd < kc):  # L or F down (its episode restarted) before J's game was over
       r.update(kind="lf", lf_when="bite" if g["bite"][n] else "walk-out" if (ks < 0 or kd < ks) else ("before set-off" if (kg < 0 or kd < kg) else "J in play"), lf_down_s=round(kd * dt, 2),
                streak_then=None if (kg < 0 or kd < kg) else (kd - kg) // WIN); out.append(r); continue
