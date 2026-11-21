@@ -586,6 +586,8 @@ from collections import deque
 from PIL import Image, ImageDraw, ImageFont
 STEM, LAB, RATE, P = sys.argv[3], sys.argv[4], sys.argv[5], float(sys.argv[6]); NG = int(sys.argv[7]) if len(sys.argv) > 7 else 5
 FACE = os.environ.get("FACE") == "1"
+REC = os.environ.get("REC") == "1"  # 2026-11-21 film: per step the scene (qpos, mocap) + the procedure's marks -> <stem>_g<i>_rec.npz, no frames drawn (ys_film.py renders)
+REC_KEYS = ("t", "ph", "still", "gema", "mhat", "coast", "rs", "lx", "amp", "lead", "delta", "ed", "dx", "dy", "go", "et", "sx", "sy", "sth", "jvel", "ks", "kg", "ka", "kc", "hit", "n", "snd")
 GI0, NTOT, NOSUM = int(os.environ.get("GI0", "0")), int(os.environ.get("NTOT", str(NG))), os.environ.get("NOSUMMARY") == "1"  # one game per process
 # (a new robot each: the startup DR - foot friction, encoder bias, COM, mass - is drawn once per process), numbered GI0 + 1 of NTOT
 W_, H_, FPS = 1280, 720, 50
@@ -657,6 +659,18 @@ for gi in range(1, NG + 1):
   def on_step(k, M):
     ks, kg, ka, kc, kd = (int(M[x][0]) for x in ("start", "go", "arr", "call", "dead")); te = (k + 1) * dt
     if kd >= 0: return True  # 7-15 bug: a fall restarts the env in this step: no frames of the restarted scene (the result card follows)
+    if REC:  # snd: 1 start call, 2 peck, 3 end call, 4 the test swing's call (J's first call: L, F start their clocks on it)
+      WS_, te_ = M["ws"], (k + 1) * dt; lead = float(T._wrap(cmd.phase - T.DELTA0)[0]); past = (lead - B.BEEP_PH) % (2 * math.pi)
+      jv = ks < 0 or (kc >= 0 and k >= kc + KSTOP) or (WAITLOOK and not bool(E["go"][0]) and te_ < float(E["t"][0]) - HANDOVER)
+      sd = 4 if (int(WS_["ph"][0]) == 20 and rst["ph"] != 20) else 1 if ks == k else 3 if kc == k else 2 if (ka >= 0 and (kc < 0 or k < kc) and past < B.OMEGA * dt) else 0
+      rst["ph"] = int(WS_["ph"][0]); so = env.__dict__.get("_ys_spot_rel"); so = so[0].tolist() if so is not None else [math.nan] * 3
+      dl = env._ys_delta; dl = float(dl[0]) if torch.is_tensor(dl) and dl.dim() else float(dl)
+      v_ = [te_, rst["ph"], float(WS_["still"][0]), float(WS_["gema"][0]), float(WS_["mhat"][0]), float(WS_["coast"][0]), float(WS_["rs"][0]), int(WS_["lx"][0]),
+            float(env._ys_amp[0]), lead, dl, float(E["d"][0]), float(E["drift"][0, 0]), float(E["drift"][0, 1]), int(E["go"][0]), float(E["t"][0]), *so, int(jv),
+            ks, kg, ka, kc, int(M["hit"][0]), 0 if kg < 0 else max(0, (min(k, kc) if kc >= 0 else k) - kg) // WIN, sd]
+      rst["row"].append(v_); rst["q"].append(env.sim.data.qpos[0].cpu().numpy().copy())
+      if mm.nmocap: rst["mp"].append(env.sim.data.mocap_pos[0].cpu().numpy().copy()); rst["mq"].append(env.sim.data.mocap_quat[0].cpu().numpy().copy())
+      return kc >= 0 and k > kc + KSTOP + int(AFTER / dt)
     view = cam_at(k, ks); img = render(view)
     if FACE:  # 7-24: J's face from the front, inset bottom-right (head_roll lean visible)
       hp = env.scene["robot"].data.site_pos_w[0, HEADS["robot"]].cpu().numpy()
@@ -706,8 +720,12 @@ for gi in range(1, NG + 1):
     fr = np.asarray(Image.alpha_composite(im, ov).convert("RGB")); put(fr); st["last"] = fr
     return (kc >= 0 and k > kc + KSTOP + int(AFTER / dt))
 
+  rst = dict(ph=-1, row=[], q=[], mp=[], mq=[])
   with torch.inference_mode(): M = episode(on_step)
   rec = records(M)[0]; rec["game"] = gi; recs.append(rec); print(f"game {gi}:", json.dumps(rec), flush=True)
+  if REC:
+    np.savez(f"{STEM}_g{gi}_rec.npz", row=np.array(rst["row"], np.float64), keys=np.array(REC_KEYS), q=np.array(rst["q"]), mp=np.array(rst["mp"]), mq=np.array(rst["mq"]), dt=dt,
+             origin=o, rec=json.dumps(rec)); mujoco.mj_saveModel(mm, f"{STEM}_g{gi}.mjb", None); continue
   np.savez(f"{STEM}_g{gi}.npz", **{k: np.array(v) for k, v in sig.items()})
   im = Image.fromarray(st["last"]).convert("RGBA"); ov = Image.new("RGBA", im.size); dr = ImageDraw.Draw(ov)
   good = rec["kind"] == "game" and rec["streak"] >= 10; box(dr, (12, H_ - 112), result(rec), FM, (20, 110, 40, 225) if good else (190, 40, 40, 225))
@@ -723,6 +741,7 @@ for gi in range(1, NG + 1):
     mi = min(range(len(cl)), key=lambda i: abs(cl[i][1] - st["hitk"])); Image.fromarray(cl[mi][0]).save(f"{STEM}_hit{gi}.png")
   del st
 
+if REC: sys.exit()
 G = [x for x in recs if x["kind"] == "game"]; ok = sum(x["streak"] >= 10 for x in G)
 pk = [math.comb(len(G), j) * P ** j * (1 - P) ** (len(G) - j) for j in range(len(G) + 1)]; cdf = np.cumsum(pk)
 lo, hi = (int(np.argmax(cdf >= 0.05)), int(np.argmax(cdf >= 0.95))) if G else (0, 0)
