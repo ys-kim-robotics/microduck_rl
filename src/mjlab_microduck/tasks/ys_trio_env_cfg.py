@@ -156,10 +156,10 @@ def _cam_track(env, key: str, site: str, occlude: bool, true_fn=None) -> torch.T
     t = env.episode_length_buf * env.step_dt * CAM_HZ + clk["ph"]
     new = (t.floor() != (t - env.step_dt * CAM_HZ).floor()) | (env.episode_length_buf <= 1)
     m = st["ring"][torch.arange(n, device=dev), clk["lag"]].clone()
-    if key in ("_ys_cam", "_ys_cam_ball"): m[:, 2] *= m[:, 0].abs() <= CAM_UMAX
+    if key in ("_ys_cam", "_ys_cam_ball", "_ys_cam_fball"): m[:, 2] *= m[:, 0].abs() <= CAM_UMAX  # 7-53: F's ball (WAITLOOK=LF) too
     m[:, :2] += CAM_NOISE * torch.randn_like(m[:, :2])
     drop = torch.rand(n, device=dev) < CAM_DROP
-    if CAM_HOLD and key in ("_ys_cam", "_ys_cam_ball"): drop |= m[:, 2] <= 0
+    if CAM_HOLD and key in ("_ys_cam", "_ys_cam_ball", "_ys_cam_fball"): drop |= m[:, 2] <= 0
     m[:, 2] = (m[:, 2] == 1).float()  # 0.5 (YS_CAM_VMAX) is delivered as the twin's own out-of-frame sample
     m[drop, :2], m[drop, 2] = st["cur"][drop, :2], 0.0
     st["prev"] = torch.where(new[:, None], st["cur"], st["prev"])

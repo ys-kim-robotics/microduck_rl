@@ -40,6 +40,7 @@ class CamFix:
     self.m = mujoco.MjModel.from_xml_path(xml); self.d = mujoco.MjData(self.m)
     self.qadr = [(i, self.m.jnt_qposadr[self.m.joint(j).id]) for i, j in enumerate(JN) if j != "mouth"]
     self.cs = self.m.site("head_camera").id; self.n, self.dt = n, dt; self.reset()
+    self.waitfix = True  # 7-53 (ys_fullset SPOTCAM=axis): False = while J waits only record the centres (AL / AF), no position fix and no C from them
 
   def reset(self):
     self.hist = [{} for _ in range(self.n)]  # tick -> (encoders, quat, odometry xyz, clock phase)
@@ -93,6 +94,7 @@ class CamFix:
       elif wj: A = self.AL[e]  # J stands and looks elsewhere (at F): L's centre from its look still holds
       if A is None: continue
       Rh = np.array([[math.cos(h), -math.sin(h)], [math.sin(h), math.cos(h)]])
+      if wj and not self.waitfix: continue
       if curF is not None and wj and self.AL[e] is not None and self.AF[e] is not None:  # both centres while waiting: J's own spot
         self.C[e] = Rh.T @ ((self.AL[e] + self.AF[e]) / 2 + Rh @ np.array(CMID) - self.AL[e])  # offset from L's (F's place included)
       self.corr[e] += self.dt / TAU * ((spot[e, :2] - A - Rh @ self.C[e]) - self.corr[e]); self.seen[e] = True

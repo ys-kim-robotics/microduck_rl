@@ -87,6 +87,13 @@ SPOTBIAS = [float(v) for v in os.environ["SPOTBIAS"].split(",")] if os.environ.g
 assert not SPOTBIAS or SPOTNOM, "SPOTBIAS corrects SPOTNOM's floor-plan spot"
 assert not (SPOTLF and SPOTNOM), "one source for J's spot"
 assert not GYROKF or JYAW, "GYROKF filters the JYAW gyro"
+SPOTCAM = os.environ.get("SPOTCAM")  # 7-53 (no radio between the robots): "1" J's spot and rope axis from its own camera while it waits (WAITLOOK=LF: L's and
+# F's ball centres, ys_camfix AL / AF; their middle + CMID, axis F->L), in its own odometry frame so its gyro-yaw error cancels on the axis; "pos" the place
+# only (axis from the prior); "axis" the axis only (place from the prior; while waiting the centres fix nothing else: a still camera's range to a ball
+# is 4-11 cm off, s49 dbg). Until both centres are in, the prior (SPOTNOM's floor plan, SPOTLF's, else the true spot). Frozen at set-off
+SPOTCAM_GATE = [float(v) for v in os.environ.get("SPOTCAM_GATE", "0.70,0.84,10").split(",")]  # m, m, deg: the measurement is used only if the centres are
+# this far apart (true 0.73-0.86, s49 dbg) and its axis within this of the prior's
+assert not SPOTCAM or (CAMFIX and WAITLOOK == "LF"), "SPOTCAM measures with the waiting look at both balls (CAM_FIX=1 WAITLOOK=LF)"
 _G4 = np.random.default_rng(11)  # part 4's draws on their own stream (the games stay the reference run's)
 TASK, MODE, CK = ("Mjlab-YsTrioJumpBeat-Flat-MicroDuck" if NOWALK else "Mjlab-YsTrioJumpBeatPick-Flat-MicroDuck"), sys.argv[1], sys.argv[2]
 VIDEO = MODE == "video"; N = 1 if VIDEO else int(sys.argv[3]); SEED = int(os.environ.get("SEED", 1)); PUSH = os.environ.get("PUSH", "none")
@@ -174,21 +181,45 @@ def jstand(x, head=None):  # J obs -> velstand actions (61-D, command block 0: s
 def look(te):
   """WAITLOOK: (N, 4) velstand head command [neck_pitch, head_pitch, head_yaw, head_roll] turning J's head to the ball the procedure
   expects (L's / F's circle centre: its spot -+ the nominal half axis, ys_camfix C_NOM), from J's estimated place and IMU yaw."""
-  sr = env.__dict__.get("_ys_spot_rel")
-  if sr is None: return torch.zeros(N, 4, device=dev)  # before the turners' spot exists (start of the game)
+  if env.__dict__.get("_ys_spot_rel") is None: return torch.zeros(N, 4, device=dev)  # before the turners' spot exists (start of the game)
+  sr = jspot()  # 7-53: aimed by the spot J believes and its own yaw estimate (before: the true spot and yaw, a leak of WAITLOOK=L / LF)
   h = sr[:, 2]; ax, nr = torch.stack([h.cos(), h.sin()], 1), torch.stack([-h.sin(), h.cos()], 1)
   c0, c1 = ys_camfix.C_NOM; rel = te - (E["t"] - J_AFTER); end = J_AFTER - HANDOVER - 0.3
   tL = (rel >= LOOK0) & (rel < (LOOKF if WAITLOOK == "LF" else end)) & (WAITLOOK != "stand"); tF = (rel >= LOOKF) & (rel < end) & (WAITLOOK == "LF")
   tgt = torch.where(tF[:, None], sr[:, :2] - (-c0 * ax + c1 * nr), sr[:, :2] - (c0 * ax + c1 * nr))
   me = rob.data.root_link_pos_w[:, :2] - env.scene.env_origins[:, :2] - (E["drift"] if ODO else 0.0)
-  b = T._wrap(torch.atan2(tgt[:, 1] - me[:, 1], tgt[:, 0] - me[:, 0]) - T._yaw(rob))
-  out = torch.zeros(N, 4, device=dev); on_ = tF | tL
-  out[:, 2] = torch.where(on_, b.clamp(-LOOK_YAW, LOOK_YAW), 0.0); out[:, 1] = torch.where(on_, LOOK_PITCH, 0.0)
+  b = T._wrap(torch.atan2(tgt[:, 1] - me[:, 1], tgt[:, 0] - me[:, 0]) - T._yaw(rob) - E["yerr"])
+  out = torch.zeros(N, 4, device=dev); on_ = tF | tL; pt = torch.full((N,), LOOK_PITCH, device=dev)
+  if LOOKSERVO:  # 7-53: keep the ball's mean image position centred (its frames' EMA, 0.4 s) by turning the head (rate LOOKSERVO /s), per target
+    if "sv" not in E: E["sv"], E["su"], E["stg"] = torch.zeros(N, 2, device=dev), torch.zeros(N, 2, device=dev), torch.zeros(N, dtype=torch.long, device=dev)
+    tg_ = tL.long() + 2 * tF.long(); nw_ = tg_ != E["stg"]; E["sv"][nw_] = 0.0; E["su"][nw_] = 0.0; E["stg"] = tg_
+    for key_, m_ in (("_ys_cam_ball", tL), ("_ys_cam_fball", tF)):
+      c_ = env.__dict__.get(key_)
+      if c_ is None: continue
+      ok_ = m_ & (c_["cur"][:, 2] > 0) & ((te - (E["t"] - J_AFTER)) >= RAMPED)  # a seen ball, the circle full
+      E["su"] = torch.where(ok_[:, None], E["su"] + dt / 0.4 * (c_["cur"][:, :2] - E["su"]), E["su"])
+      ang_ = torch.stack([torch.atan(E["su"][:, 0] * ys_camfix.TH), torch.atan(E["su"][:, 1] * ys_camfix.TV)], 1)  # rad right, up
+      E["sv"] = torch.where(m_[:, None], E["sv"] + LOOKSERVO * dt * torch.stack([-ang_[:, 0], -ang_[:, 1]], 1), E["sv"]).clamp(-0.3, 0.3)
+    b = b + E["sv"][:, 0]; pt = pt + E["sv"][:, 1]  # yaw + = left; pitch - = up
+  out[:, 2] = torch.where(on_, b.clamp(-LOOK_YAW, LOOK_YAW), 0.0); out[:, 1] = torch.where(on_, pt.clamp(-1.0, 0.6), 0.0)
   return out
 
 
+LOOKSERVO = float(os.environ.get("LOOKSERVO", "0"))  # 7-53: /s, the head's ball-centring rate while J looks (0 off)
 LOOK_YAW, LOOK_PITCH = 1.35, float(os.environ.get("LOOK_PITCH", "-0.3"))  # rad: velstand's head commands were trained to +-1.40 / +-1.10;
 # pitch -0.3 (head up): L's ball in J's tracker 86% of the wait vs 78% at 0, 65% at +0.3 (16 games, s16/wait/looktest.py)
+
+
+def jprior():  # (N, 3) J's spot before its own measurement: SPOTNOM's floor plan, else the true / received one (SPOTLF); None before it exists
+  return E["spotnom"] if SPOTNOM else env.__dict__.get("_ys_spot_rel")
+
+
+def jspot():
+  """(N, 3) the spot J's procedure steers by (xy from the env origin, heading F->L): the prior (jprior), replaced by J's own
+  measurement once it has one (SPOTCAM). None before the turners' spot exists."""
+  sr = jprior()
+  if SPOTCAM and sr is not None: sr = torch.where(E["hascam"][:, None], E["spotcam"], sr)
+  return sr
 
 
 def noclock(o):  # the handover jumper (E5 line) was trained clock-free: its head-command slots read 0
@@ -199,8 +230,7 @@ def hook(c):
   """enter_hook (the jumper's training command: wait at y0, set off in the window, run in at gain 6 / 0.8 m/s, A turns over
   the last 12 cm) in the frame of the spot the turners make (ys_trio_scn.spot_from_turners: xy, heading F->L)."""
   e, t = E, env.episode_length_buf * dt
-  sr = env.__dict__.get("_ys_spot_rel"); sr = torch.zeros(N, 3, device=dev) if sr is None else sr
-  if SPOTNOM: sr = e["spotnom"]
+  sr = jspot(); sr = torch.zeros(N, 3, device=dev) if sr is None else sr
   sr = sr + e["belief"]  # BELIEF: the spot J thinks the turners make (0 unless set)
   th = sr[:, 2]; cs, sn = th.cos(), th.sin()
   dl = T.DELTA0 if (CLOCKOFF or LEAR or ROPELOCK or ENTRYOFF) else env.__dict__.get("_ys_delta", T.DELTA0)  # CLOCKOFF / LEAR: J sets off on its own clock
@@ -231,7 +261,7 @@ if ODO:
   _a = torch.tensor(np.random.default_rng(7).uniform(0, 2 * math.pi, N), dtype=torch.float32, device=dev)  # its own stream: the games stay the reference run's
   _P0E = P0ERR / 100 * torch.stack([_a.cos(), _a.sin()], 1)
   _OFF, _H = torch.zeros(N, 2, device=dev), torch.full((N, 2, 2), math.nan, device=dev)  # HOLD: offset on the output, last two outputs
-  if CAMFIX: import ys_camfix; _CF = ys_camfix.CamFix(N, dt)
+  if CAMFIX: import ys_camfix; _CF = ys_camfix.CamFix(N, dt); _CF.waitfix = SPOTCAM != "axis"
   if CORR:
     import ys_memprobe; _cm = torch.load(CORR, weights_only=False); _CN = ys_memprobe.make_net(len(_cm["mu"]) + 2).to(dev); _CN.load_state_dict(_cm["net"])
     _CMU, _CSD, _CYM = (torch.as_tensor(_cm[k_], dtype=torch.float32, device=dev) for k_ in ("mu", "sd", "ym")); CORR_GO = _cm.get("frm") == "go"
@@ -308,7 +338,7 @@ def odo_step(k, M):
     want = 2 * h1 - h0; _OFF[on] += torch.where(w_[:, None], want - est, 0.0); est = torch.where(w_[:, None], want, est); _H[on, 0], _H[on, 1] = h1, est
   _O0[on] = torch.where(_O0[on].isnan(), est, _O0[on])  # the odometry keeps running across games (video): from this game's first tick
   world = _P0[on] + est - _O0[on]
-  sp = E["spotnom"] if SPOTNOM else env.__dict__.get("_ys_spot_rel"); cb = env.__dict__.get("_ys_cam_ball")
+  sp = jspot(); cb = env.__dict__.get("_ys_cam_ball")
   if CAMFIX and sp is not None and cb is not None:
     spw = torch.cat([sp[:, :2] + env.scene.env_origins[:, :2], sp[:, 2:]], 1).cpu().numpy(); cur, curF, wt = cb["cur"], None, None
     if WAITLOOK:  # frames only once the circle is full (it ramps up over 1 s after the call); F's ball tracked too (LF)
@@ -320,6 +350,22 @@ def odo_step(k, M):
     corr = _CF.step(k, ids, x[:, :15], x[:, 15:], torch.cat([world, est3[:, 2:]], 1).cpu().numpy(), cmd.phase[on].cpu().numpy(),
                     cur.cpu().numpy(), np.full(N, int(CAMLAG)) if CAMLAG else env._ys_cam_clock["lag"].cpu().numpy(), spw, curF, wt)
     world = world + torch.as_tensor(corr, dtype=world.dtype, device=dev)
+    if SPOTCAM:  # J's own spot from the two centres it fixed while waiting (both in the uncorrected odometry frame, as J would hold them)
+      og = env.scene.env_origins[:, :2].cpu().numpy()
+      for j, n in enumerate(ids):
+        if wt[j] and _CF.AL[n] is not None and _CF.AF[n] is not None:
+          ax_ = _CF.AL[n] - _CF.AF[n]; hm_ = math.atan2(ax_[1], ax_[0]); h0_ = float(jprior()[n, 2])
+          if not (SPOTCAM_GATE[0] <= np.linalg.norm(ax_) <= SPOTCAM_GATE[1] and abs(math.remainder(hm_ - h0_, 2 * math.pi)) <= math.radians(SPOTCAM_GATE[2])):
+            E["hascam"][n] = False; continue  # implausible: J keeps (or goes back to) the prior
+          h_ = h0_ if SPOTCAM == "pos" else hm_
+          if SPOTCAM == "axis": p_ = jprior()[n, :2].cpu().numpy()
+          else:
+            c_, s_ = math.cos(h_), math.sin(h_); p_ = (_CF.AL[n] + _CF.AF[n]) / 2 + np.array([c_ * ys_camfix.CMID[0] - s_ * ys_camfix.CMID[1], s_ * ys_camfix.CMID[0] + c_ * ys_camfix.CMID[1]]) - og[n]
+          E["spotcam"][n] = torch.tensor([p_[0], p_[1], h_], device=dev); E["hascam"][n] = True
+      if os.environ.get("SPOTCAM_DBG"):  # temporary: the true stem-end circles' centres (mean of the stem ends while J waits, after the ramp)
+        w_ = torch.as_tensor(wt, device=dev) & ~ramp[on, 0]
+        for key_, e_, si_ in (("dL", tu, SI), ("dF", pa, SJ)):
+          E.setdefault(key_, torch.zeros(N, 3, device=dev))[on] += torch.where(w_[:, None], torch.cat([e_.data.site_pos_w[on, si_, :2], torch.ones(len(on), 1, device=dev)], 1), 0.0)
   if CORR or EXPL:  # c0: the correction the latest observation was made with
     c0 = E["corr"][on]; ref = (M["go"] if CORR_GO else M["arr"])[on]; act = ((ref >= 0) & (k >= ref + (0 if CORR_GO else 25)) & (M["call"][on] < 0))[:, None]
     if CORR: left = (_CN(torch.cat([((E["hb"][on].flatten(1) - _CMU) / _CSD).clamp(-5, 5), 100 * c0], 1)) + _CYM) / 100
@@ -350,6 +396,7 @@ def episode(on_step=None):
   E = {"y0": z(), "ph": z(), "side": z(), "d_prev": z(), "d": z(), "mode": z().long(), "fw": z().bool(), "go": z().bool(), "near": z().bool(), "t": torch.full((N,), math.inf, device=dev),
        "drift": torch.zeros(N, 2, device=dev), "belief": torch.zeros(N, 3, device=dev), "yerr": torch.zeros(N, device=dev), "corr": torch.zeros(N, 2, device=dev), "hb": torch.zeros(N, 50, 73, device=dev), "snap": torch.zeros(N, dtype=torch.bool, device=dev)}
   if GYROKF: E.update(kb=torch.zeros(N, device=dev), kP=torch.full((N,), GYROKF[0] ** 2, device=dev), kp=torch.full((N,), math.nan, device=dev))
+  if SPOTCAM: E.update(spotcam=torch.zeros(N, 3, device=dev), hascam=torch.zeros(N, dtype=torch.bool, device=dev))
   if BELIEF[0] or BELIEF[1]:  # check 4: a fixed belief error per game (position: random direction; heading: random sign)
     a_ = torch.rand(N, device=dev) * 2 * math.pi; sg = torch.where(torch.rand(N, device=dev) < 0.5, -1.0, 1.0)
     E["belief"] = torch.stack([BELIEF[0] / 100 * a_.cos(), BELIEF[0] / 100 * a_.sin(), sg * math.radians(BELIEF[1])], 1)
@@ -376,6 +423,7 @@ def episode(on_step=None):
   env._ys_in = torch.zeros(N, dtype=torch.bool, device=dev)  # ys_beat reads it (J's beeps once in): its spot
   M = {k: torch.full((N,), -1, dtype=torch.long, device=dev) for k in ("start", "go", "arr", "hit", "call", "dead", "jdown", "jdph")}
   M["cause"] = torch.zeros(N, dtype=torch.long, device=dev); M["spot"] = torch.full((N, 3), math.nan, device=dev); M["werr"] = torch.full((N, 2), math.nan, device=dev)
+  M["aim"] = torch.full((N, 3), math.nan, device=dev)
   if SPOTLF: M["spottru"] = torch.full((N, 3), math.nan, device=dev)
   if HEADYAW: env._ys_hyaw = {"turner": torch.zeros(N, device=dev), "partner": torch.zeros(N, device=dev)}
   M["geo"] = torch.full((N, 3), math.nan, device=dev); M["bite"] = torch.zeros(N, dtype=torch.bool, device=dev); M["gerr"] = gerr
@@ -477,6 +525,11 @@ def episode(on_step=None):
     if m.any():  # J's place at the set-off vs its waiting place, in the spot frame (mm): along F->L, out to its left
       d_ = rob.data.root_link_pos_w[:, :2] - env.scene.env_origins[:, :2] - sr[:, :2]; c_, s_ = sr[:, 2].cos(), sr[:, 2].sin()
       M["werr"] = torch.where(m[:, None], 1000 * torch.stack([d_[:, 0] * c_ + d_[:, 1] * s_, -d_[:, 0] * s_ + d_[:, 1] * c_ - E["y0"]], 1), M["werr"])
+      # 7-53: how wrong J's aim is at the set-off (true spot - J's spot - J's position error, in the true spot frame: mm along F->L, across; deg
+      # true axis - J's axis + J's yaw error): where it will run in and turn to, by its own estimates, against where it should
+      js_ = jspot(); a_ = tru[:, :2] - js_[:, :2] - (E["drift"] if ODO else 0.0); ct_, sn2_ = tru[:, 2].cos(), tru[:, 2].sin()
+      aim_ = torch.stack([1000 * (a_[:, 0] * ct_ + a_[:, 1] * sn2_), 1000 * (-a_[:, 0] * sn2_ + a_[:, 1] * ct_), torch.rad2deg(T._wrap(tru[:, 2] - js_[:, 2] + E["yerr"]))], 1)
+      M["aim"] = torch.where(m[:, None], aim_, M["aim"])
     M["arr"] = torch.where(alive & (M["arr"] < 0) & E["near"], k, M["arr"]); env._ys_in = M["arr"] >= 0
     down = rob.data.projected_gravity_b[:, 2] > -0.5; rs = T.rope_state(env)
     jd = alive & (M["jdown"] < 0) & down; M["jdown"] = torch.where(jd, k, M["jdown"]); M["jdph"] = torch.where(jd, WS["ph"], M["jdph"])  # J's first fall, the walk-out phase then
@@ -536,6 +589,10 @@ def records(M):
                                             round(float(T._wrap(torch.deg2rad(torch.tensor(float(g["spot"][n][2]))) - E["spotnom"][n, 2].cpu()) * 180 / math.pi), 2)]  # true - nominal: mm, mm, deg
     if SPOTLF and ks >= 0: r["spotlf"] = [round(float(g["spottru"][n][0] - g["spot"][n][0]), 1), round(float(g["spottru"][n][1] - g["spot"][n][1]), 1),
                                           round(float((g["spottru"][n][2] - g["spot"][n][2] + 180) % 360 - 180), 2)]  # true - from L's and F's estimates: mm, mm, deg
+    r["aim"] = [round(float(v), 1) for v in g["aim"][n]]  # 7-53: J's aim error at the set-off (mm along, mm across, deg; see episode)
+    if SPOTCAM: r["spotcam"] = bool(E["hascam"][n])  # J measured its spot (else it went on the prior)
+    if os.environ.get("SPOTCAM_DBG") and "dL" in E: r["dbg"] = [None if _CF.AL[n] is None else [round(1000 * float(v), 1) for v in _CF.AL[n]], None if _CF.AF[n] is None else [round(1000 * float(v), 1) for v in _CF.AF[n]]] + [
+        [round(1000 * float(v), 1) for v in (E[k_][n, :2] / E[k_][n, 2].clamp(min=1))] for k_ in ("dL", "dF")] + [[round(1000 * float(v), 1) for v in env.scene.env_origins[n, :2]]]
     out.append(r)
   return out
 
