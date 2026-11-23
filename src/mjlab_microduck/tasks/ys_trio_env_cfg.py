@@ -86,7 +86,7 @@ def rope_phase_obs(env) -> torch.Tensor:
 # circles with the rope and stays in frame 89% of the time (handle tip 45%: the jumper's head swings).
 CAM_TAN_H = math.tan(math.radians(31.0))
 CAM_TAN_V = CAM_TAN_H * 9 / 16
-CAM_HZ = 30.0
+CAM_HZ = float(__import__("os").environ.get("YS_CAM_HZ", "30"))  # 7-54: J's camera frame rate (the IMX219's full 4:3 mode runs at 21)
 CAM_LAG = tuple(int(v) for v in __import__("os").environ.get("YS_CAM_LAG", "3,5").split(","))  # policy steps (60-100 ms): capture + ISP + tracker, unmeasured -> randomized per env; YS_CAM_LAG="lo,hi" (full check 2026-11-15)
 CAM_NOISE = 0.01  # normalized image units (~6 px at 1280)
 CAM_DROP = float(__import__("os").environ.get("YS_CAM_FRAME_DROP", "0.05"))  # per frame; 7-18: 재학습 7 trained at 0 (the YS_CAM_DROP name clash), 재학습 9/10 at 0.05
@@ -95,11 +95,22 @@ CAM_DROP = float(__import__("os").environ.get("YS_CAM_FRAME_DROP", "0.05"))  # p
 # on L's head (those 6 slots = never seen). YS_CAM_HOLD=1: a frame without the marker in it carries the last delivered u, v (as a dropped frame
 # does), not the true ones. YS_CAM_VMAX: the real frame's half-height in v (that camera is +-31 deg tall = 1.778): a marker above or below the
 # twin's frame but inside the real one is not held; J gets it as the twin gives it (v at the edge, valid 0), which a real tracker can reproduce.
-CAM_UMAX = float(__import__("os").environ.get("YS_CAM_UMAX", "1"))
+# 7-54: either may be "lo,hi", the extent on the negative (left / down) and positive (right / up) side: the alpha camera's own calibration
+# (robotd-params CameraIntrinsics::alpha) puts its optical axis off the frame's centre; either may pass 1 (a wider camera: the beta's).
+_box = lambda s_: (float(s_.split(",")[0]), float(s_.split(",")[-1]))
+CAM_UL, CAM_UH = _box(__import__("os").environ.get("YS_CAM_UMAX", "1"))
 CAM_NOHEAD = __import__("os").environ.get("YS_CAM_NOHEAD") == "1"
 CAM_HOLD = __import__("os").environ.get("YS_CAM_HOLD") == "1"
-CAM_VMAX = float(__import__("os").environ.get("YS_CAM_VMAX", "1"))
+CAM_VL, CAM_VH = _box(__import__("os").environ.get("YS_CAM_VMAX", "1"))
 CAM_HEADOCC = __import__("os").environ.get("YS_CAM_HEADOCC") == "1"  # full check part 4 (eval): rope links hide L's head marker too, as they hide its ball
+# 7-54 (eval, J's two markers): YS_CAM_GAZE=0|1 fills a frame the marker is missing from (out of the real frame, or hidden; not a random drop) with
+# the last real sighting's direction, turned by how far J's camera has turned since (IMU + joint encoders on the robot), instead of holding u, v.
+# 1: valid 1 where that lands outside the real frame but inside the trained one (the policy saw such frames with valid 1), else 0; 0: valid 0.
+# YS_CAM_GAZE_JIT: deg of per-step error on the camera's orientation estimate (each axis). Policy obs only: CAM_FIX still reads the held "cur".
+CAM_GAZE = __import__("os").environ.get("YS_CAM_GAZE")
+CAM_GAZE_JIT = math.radians(float(__import__("os").environ.get("YS_CAM_GAZE_JIT", "0")))
+CAM_FILL = __import__("os").environ.get("YS_CAM_FILL", "rot")  # see _gaze_fill
+CAM_FIT_TAU, CAM_FIT_RIDGE = float(__import__("os").environ.get("YS_CAM_FIT_TAU", "2.0")), float(__import__("os").environ.get("YS_CAM_FIT_RIDGE", "1.0"))
 
 
 def _cam_vec(env, site: str, who: str = "turner"):
@@ -122,7 +133,7 @@ def _cam_true(env, site: str = "head_imu", occlude: bool = False, who: str = "tu
   x = d[:, 0].clamp(min=1e-3)
   u, v = -d[:, 1] / x / CAM_TAN_H, d[:, 2] / x / CAM_TAN_V
   ok = (d[:, 0] > 0.02) & (u.abs() <= 1) & (v.abs() <= 1)
-  tall = (d[:, 0] > 0.02) & (u.abs() <= 1) & (v.abs() > 1) & (v.abs() <= CAM_VMAX)  # 7-29: in the real, taller frame only (valid 0.5 until _cam_track)
+  tall = (d[:, 0] > 0.02) & ~((u.abs() <= 1) & (v.abs() <= 1)) & (u >= -CAM_UL) & (u <= CAM_UH) & (v >= -CAM_VL) & (v <= CAM_VH)  # 7-29: in the real frame only (valid 0.5 until _cam_track)
   if occlude:  # a rope link across the line of sight hides the ball. ponytail: the turner's own head/body never does
     seg = p1 - p0
     L = env.scene["rope"].data.body_link_pos_w  # link origins are ~7 cm apart: test 4 points per link
@@ -156,18 +167,98 @@ def _cam_track(env, key: str, site: str, occlude: bool, true_fn=None) -> torch.T
     t = env.episode_length_buf * env.step_dt * CAM_HZ + clk["ph"]
     new = (t.floor() != (t - env.step_dt * CAM_HZ).floor()) | (env.episode_length_buf <= 1)
     m = st["ring"][torch.arange(n, device=dev), clk["lag"]].clone()
-    if key in ("_ys_cam", "_ys_cam_ball", "_ys_cam_fball"): m[:, 2] *= m[:, 0].abs() <= CAM_UMAX  # 7-53: F's ball (WAITLOOK=LF) too
+    if key in ("_ys_cam", "_ys_cam_ball", "_ys_cam_fball"): m[:, 2] *= (m[:, 0] >= -CAM_UL) & (m[:, 0] <= CAM_UH)  # 7-53: F's ball (WAITLOOK=LF) too
     m[:, :2] += CAM_NOISE * torch.randn_like(m[:, :2])
     drop = torch.rand(n, device=dev) < CAM_DROP
+    rdrop, miss = drop.clone(), m[:, 2] <= 0
     if CAM_HOLD and key in ("_ys_cam", "_ys_cam_ball", "_ys_cam_fball"): drop |= m[:, 2] <= 0
     m[:, 2] = (m[:, 2] == 1).float()  # 0.5 (YS_CAM_VMAX) is delivered as the twin's own out-of-frame sample
+    gaze = CAM_GAZE is not None and key in ("_ys_cam", "_ys_cam_ball")
+    if gaze: gm = _gaze_fill(env, st, m, rdrop, miss, clk["lag"], new)
     m[drop, :2], m[drop, 2] = st["cur"][drop, :2], 0.0
     st["prev"] = torch.where(new[:, None], st["cur"], st["prev"])
     st["cur"] = torch.where(new[:, None], m, st["cur"])
+    if gaze:
+      st["gprev"] = torch.where(new[:, None], st["gcur"], st["gprev"])
+      st["gcur"] = torch.where(new[:, None], gm, st["gcur"])
     seen = new & (m[:, 2] > 0)  # age: s since the last delivered valid sighting (capped 1 s; 1 at reset)
     st["age"] = torch.where(seen, torch.zeros_like(st["age"]), (st["age"] + env.step_dt).clamp(max=1.0))
     st["age"][env.episode_length_buf <= 1] = 1.0
+  if CAM_GAZE is not None and key in ("_ys_cam", "_ys_cam_ball"): return torch.cat([st["gcur"], st["gprev"]], -1)
   return torch.cat([st["cur"], st["prev"]], -1)
+
+
+def _gaze_fill(env, st, m, rdrop, miss, lag, new):
+  """7-54 YS_CAM_GAZE: (N, 3) the policy's frame. A missing marker (not a random drop) gets a predicted u, v instead of the held ones; a
+  random drop holds the last delivered frame, as trained. YS_CAM_FILL picks the prediction:
+  rot (default): the last real sighting's world ray (camera orientation at capture), seen from the camera's orientation now (rotation
+       only: J's head moves ~2 cm against ~0.5 m to L).
+  fitw: per marker, a least-squares fit of the world ray's two angles against J's clock phase at capture, c + a cos + b sin (the ball
+       circles once per rope turn), forgetting over YS_CAM_FIT_TAU s, seen from the camera's orientation now.
+  fiti: the same fit on u, v themselves (J's head bob runs on the same clock): no orientation needed."""
+  n, dev = m.shape[0], m.device
+  rob = env.scene["robot"]
+  if not hasattr(env, "_ys_cam_site"): env._ys_cam_site = rob.find_sites(["head_camera"])[0][0]
+  Rk = env.__dict__.get("_ys_gaze_R")  # per step: the estimated camera orientation and J's clock phase (shared by both markers)
+  if Rk is None or Rk["step"] != env.common_step_counter:
+    R = matrix_from_quat(rob.data.site_quat_w[:, env._ys_cam_site])
+    if CAM_GAZE_JIT > 0:
+      w = CAM_GAZE_JIT * torch.randn(n, 3, device=dev); a = w.norm(dim=-1, keepdim=True).clamp(min=1e-9); k_ = w / a
+      K = torch.zeros(n, 3, 3, device=dev); K[:, 0, 1], K[:, 0, 2], K[:, 1, 2] = -k_[:, 2], k_[:, 1], -k_[:, 0]; K = K - K.transpose(1, 2)
+      R = R @ (torch.eye(3, device=dev) + a[..., None].sin() * K + (1 - a[..., None].cos()) * (K @ K))
+    ph = env.command_manager.get_term("head_pose").phase.float().expand(n)
+    if Rk is None: ring, pring = R[:, None].repeat(1, CAM_LAG[1] + 1, 1, 1), ph[:, None].repeat(1, CAM_LAG[1] + 1)
+    else: ring, pring = torch.cat([R[:, None], Rk["ring"][:, :-1]], 1), torch.cat([ph[:, None], Rk["pring"][:, :-1]], 1)
+    Rk = env._ys_gaze_R = dict(step=env.common_step_counter, ring=ring, pring=pring)
+  ar = torch.arange(n, device=dev)
+  Rc, phc = Rk["ring"][ar, lag], Rk["pring"][ar, lag]
+  if "gcur" not in st:
+    st["gcur"], st["gprev"] = st["cur"].clone(), st["prev"].clone()
+    st["gw"], st["ghave"] = torch.zeros(n, 3, device=dev), torch.zeros(n, dtype=torch.bool, device=dev)
+    st["fP"], st["fq"], st["fa0"] = torch.zeros(n, 3, 3, device=dev), torch.zeros(n, 3, 2, device=dev), torch.full((n,), math.nan, device=dev)
+  reset = env.episode_length_buf <= 1
+  real = new & (m[:, 2] == 1) & ~rdrop
+  ray = torch.stack([torch.ones(n, device=dev), -m[:, 0] * CAM_TAN_H, m[:, 1] * CAM_TAN_V], -1)
+  wr = (Rc @ ray[..., None])[..., 0]
+  st["gw"] = torch.where(real[:, None], wr, st["gw"]); st["ghave"] |= real; st["ghave"][reset] = False
+  d = (Rc.transpose(1, 2) @ st["gw"][..., None])[..., 0]
+  if CAM_FILL in ("fitw", "fiti"):
+    st["fP"][reset], st["fq"][reset], st["fa0"][reset] = 0.0, 0.0, math.nan
+    st["fa0"] = torch.where(real & st["fa0"].isnan(), torch.atan2(wr[:, 1], wr[:, 0]), st["fa0"])
+    if CAM_FILL == "fitw": y = torch.stack([_wrap(torch.atan2(wr[:, 1], wr[:, 0]) - st["fa0"]), torch.atan2(wr[:, 2], wr[:, :2].norm(dim=-1))], -1)
+    else: y = m[:, :2]
+    h = torch.stack([torch.ones_like(phc), phc.cos(), phc.sin()], -1)
+    lam = torch.where(new, math.exp(-1.0 / (CAM_HZ * CAM_FIT_TAU)), 1.0)[:, None, None]; r_ = real.float()[:, None, None]
+    st["fP"] = lam * st["fP"] + r_ * h[:, :, None] * h[:, None, :]
+    st["fq"] = lam * st["fq"] + r_ * h[:, :, None] * torch.nan_to_num(y)[:, None, :]
+    th = torch.linalg.solve(st["fP"] + torch.diag(torch.tensor([1e-3, CAM_FIT_RIDGE, CAM_FIT_RIDGE], device=dev)), st["fq"])
+    yh = (h[:, None, :] @ th)[:, 0]
+    fitok = st["fP"][:, 0, 0] > 3.0
+    if CAM_FILL == "fitw":
+      al, be = st["fa0"] + yh[:, 0], yh[:, 1]
+      dw = torch.stack([be.cos() * al.cos(), be.cos() * al.sin(), be.sin()], -1)
+      d = torch.where(fitok[:, None], (Rc.transpose(1, 2) @ dw[..., None])[..., 0], d)
+    else:
+      d = torch.where(fitok[:, None], torch.stack([torch.ones_like(phc), -yh[:, 0] * CAM_TAN_H, yh[:, 1] * CAM_TAN_V], -1), d)
+  x = d[:, 0].clamp(min=1e-3)
+  u, v = (-d[:, 1] / x / CAM_TAN_H).clamp(-1, 1), (d[:, 2] / x / CAM_TAN_V).clamp(-1, 1)
+  fill = miss & ~rdrop & st["ghave"] & (d[:, 0] > 0.02)
+  ok = (CAM_GAZE == "1") & (u.abs() <= 1) & ((u < -CAM_UL) | (u > CAM_UH)) & (v.abs() <= 1)
+  gm = m.clone()
+  gm[:, 0], gm[:, 1] = torch.where(fill, u, gm[:, 0]), torch.where(fill, v, gm[:, 1]); gm[:, 2] = torch.where(fill, ok.float(), gm[:, 2])
+  hold = rdrop | (miss & ~fill)
+  gm[hold, :2], gm[hold, 2] = st["gcur"][hold, :2], 0.0
+  if GAZE_LOG is not None:  # YS_CAM_GAZE_LOG=path.npz (diagnostic): per step, per env: new, missing, filled, true u v, delivered u v, the held u v, phase
+    GAZE_LOG.setdefault(id(st), []).append(torch.stack([new, miss, fill, *m[:, :2].T, *gm[:, :2].T, *st["cur"][:, :2].T, phc], -1).half().cpu())
+  return gm
+
+
+GAZE_LOG = {} if __import__("os").environ.get("YS_CAM_GAZE_LOG") else None
+if GAZE_LOG is not None:
+  def _gaze_save():
+    import numpy as np
+    np.savez(__import__("os").environ["YS_CAM_GAZE_LOG"], **{f"k{i}": torch.stack(v).float().numpy() for i, v in enumerate(GAZE_LOG.values())})
+  __import__("atexit").register(_gaze_save)
 
 
 def cam_tip_obs(env) -> torch.Tensor:
