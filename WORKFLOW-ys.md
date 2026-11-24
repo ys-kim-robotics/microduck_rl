@@ -9,7 +9,8 @@
 - `LEARNING-ys.md`: 개념을 설명하는 방식과 용어집입니다. 새 핵심 용어가 나오면 용어집에 한 줄 추가합니다.
 - `STAGES-ys.md`: 실험 기록입니다. 바꾼 것 → 예측 → 결과 → 해석 순서로 쓰고 커밋 해시를 남깁니다. 지금 기준(baseline)도 여기에 있습니다.
 - `DEPLOY-ys.md`: 실물 투입 전 고려사항입니다. 항목별 상태와 개선 기록을 담습니다.
-- `docs/ys/history_v7.png`: baseline v6 → v7(2026-11-17~21, 7-43~7-51) 히스토리입니다(`docs/ys/history_v7.py`). 그 전은 `docs/ys/history_v6.png`: 히스토리 그래프입니다(위쪽은 2026-11-13까지의 `history_v4.png` 그대로). `docs/ys/baseline_lineage_v6.png`: 베이스라인 계보도입니다(v1·v2는 `baseline_lineage.png`). 새 baseline이 나오면 `docs/ys/history_v6.py`로 둘 다 갱신합니다.
+- `docs/ys/overview_v7.png`: baseline v7 한눈에(무엇을 하나, 정책과 절차, 한 판의 순서, 성적, 약점, 남은 일, 정할 것, `docs/ys/overview_v7.py`). 처음 보는 사람은 이것부터 봅니다.
+- `docs/ys/history_v7.png`: 처음(2026-11-02)부터 2026-11-24까지의 히스토리 그래프입니다(위쪽은 2026-11-17까지의 `history_v6.png` 그대로). `docs/ys/baseline_lineage_v7.png`: 베이스라인 계보도입니다(v1·v2는 `baseline_lineage.png`). 둘 다 `docs/ys/history_v7.py`로 그립니다. 새 baseline이 나오면 이 파일로 둘 다 갱신하고, 한눈에 그림도 고칩니다.
 
 ## 1. 말하기
 - 한국어로 답합니다. 전문 용어는 영어 원어를 먼저 씁니다(예: `drift(드리프트)`).
